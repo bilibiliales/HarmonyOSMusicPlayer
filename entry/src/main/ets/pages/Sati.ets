@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { HeartLike } from '../components/HeartLike'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import {
@@ -153,7 +154,7 @@ export struct SatiPage {
     const songs = queueSource.map((resource: SatiResource) => this.toSong(resource))
     const index = Math.max(0, queueSource.findIndex((resource: SatiResource) => resource.id === item.id))
     await playerController.setQueue(songs, index, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private isSubscribed(item: SatiResource): boolean {

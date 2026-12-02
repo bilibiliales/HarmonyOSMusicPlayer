@@ -20,6 +20,81 @@
         "2*2",
         "2*4"
       ]
+    },
+    {
+      "name": "music_calendar",
+      "displayName": "$string:calendar_card_name",
+      "description": "$string:calendar_card_description",
+      "src": "./ets/musiccard/CalendarCard.ets",
+      "uiSyntax": "arkts",
+      "window": { "designWidth": 720, "autoDesignWidth": true },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "updateDuration": 1,
+      "defaultDimension": "2*4",
+      "supportDimensions": ["2*4", "4*4"]
+    },
+    {
+      "name": "private_roaming",
+      "displayName": "$string:roaming_card_name",
+      "description": "$string:roaming_card_description",
+      "src": "./ets/musiccard/RoamingCard.ets",
+      "uiSyntax": "arkts",
+      "window": { "designWidth": 720, "autoDesignWidth": true },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "updateDuration": 1,
+      "defaultDimension": "2*4",
+      "supportDimensions": ["2*4"]
+    },
+    {
+      "name": "listening_month",
+      "displayName": "$string:footprint_month_card_name",
+      "description": "$string:footprint_card_description",
+      "src": "./ets/musiccard/FootprintCard.ets",
+      "uiSyntax": "arkts",
+      "window": { "designWidth": 720, "autoDesignWidth": true },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "updateDuration": 1,
+      "defaultDimension": "2*4",
+      "supportDimensions": ["2*4"]
+    },
+    {
+      "name": "listening_week",
+      "displayName": "$string:footprint_week_card_name",
+      "description": "$string:footprint_card_description",
+      "src": "./ets/musiccard/FootprintCard.ets",
+      "uiSyntax": "arkts",
+      "window": { "designWidth": 720, "autoDesignWidth": true },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "updateDuration": 1,
+      "defaultDimension": "2*4",
+      "supportDimensions": ["2*4"]
+    },
+    {
+      "name": "listening_total",
+      "displayName": "$string:footprint_total_card_name",
+      "description": "$string:footprint_card_description",
+      "src": "./ets/musiccard/FootprintCard.ets",
+      "uiSyntax": "arkts",
+      "window": { "designWidth": 720, "autoDesignWidth": true },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "updateDuration": 1,
+      "defaultDimension": "2*2",
+      "supportDimensions": ["2*2"]
     }
   ]
 }

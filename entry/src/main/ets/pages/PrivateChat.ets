@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import {
   ApiAlbum,
@@ -364,7 +365,7 @@ export struct PrivateChatPage {
 
   private async playSong(song: songItemType): Promise<void> {
     await playerController.setQueue([song], 0, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private openOtherUserProfile(): void {

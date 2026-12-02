@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SongMoreButton } from '../components/SongMoreButton'
 import {
   ArtistPageParam,
@@ -322,7 +323,7 @@ struct Recommend {
       }
       this.heartModeCover = queue[0].img
       await playerController.setQueue(queue, 0, true)
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
     } catch (error) {
       this.refreshText = error instanceof Error ? error.message : '心动模式加载失败'
     } finally {

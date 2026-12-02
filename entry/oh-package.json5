@@ -5,6 +5,8 @@
   "main": "",
   "author": "",
   "license": "",
-  "dependencies": {}
+  "dependencies": {
+    "libmusic_effects.so": "file:./src/main/cpp/types/libmusic_effects"
+  }
 }
 

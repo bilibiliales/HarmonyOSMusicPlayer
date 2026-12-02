@@ -25,6 +25,9 @@ import { secureAudioUrl, StreamingAudioSource } from './StreamingAudio'
 import { MemoryAudioLoad } from './MemoryAudioSource'
 import { RadioService } from './RadioService'
 import { CloudService } from './CloudService'
+import { nearestPlaybackRate, PLAYBACK_RATES } from './PlaybackRate'
+import { AudioEffectService, EffectAudioSource } from './AudioEffectService'
+import { StatusLyricsService } from './StatusLyricsService'
 
 export class PlayerController {
   private static instance: PlayerController = new PlayerController()
@@ -81,8 +84,14 @@ export class PlayerController {
   // Whole-file (non-streaming) loader, used when the streaming toggle is off. Also
   // outlives the load and is cancelled on song switch / teardown.
   private audioLoad?: MemoryAudioLoad
+  private effectSource?: EffectAudioSource
+  private effectSubscribed: boolean = false
 
   private closeAudioStream(): void {
+    AudioEffectService.cancelProcessing()
+    this.effectSource?.cancel()
+    this.effectSource = undefined
+    if (this.store) { this.store.effectsApplied = false }
     this.audioStream?.cancel()
     this.audioStream = undefined
     this.audioLoad?.cancel()
@@ -182,12 +191,46 @@ export class PlayerController {
   }
 
   bind(store: PlayerStore, uiContext?: UIContext): void {
+    const previous = this.store
+    // 卡片可先在后台启动播放；首页绑定时采用正在运行的播放器状态。
+    if (previous && previous !== store) {
+      store.setQueue(previous.queue, previous.currentIndex)
+      store.currentSong = previous.currentSong
+      store.position = previous.position
+      store.duration = previous.duration
+      store.isPlaying = previous.isPlaying
+      store.isLoading = previous.isLoading
+      store.isRoaming = previous.isRoaming
+      store.playMode = previous.playMode
+      store.playbackSpeed = previous.playbackSpeed
+      store.effectsApplied = previous.effectsApplied
+      store.quality = previous.quality
+      store.actualQuality = previous.actualQuality
+      store.errorMessage = previous.errorMessage
+    }
     this.store = store
+    StatusLyricsService.bind(store)
+    if (!this.effectSubscribed) {
+      this.effectSubscribed = true
+      AudioEffectService.subscribe(() => {
+        if (this.released || !this.store?.hasQueue()) { return }
+        this.resumePosition = this.store.isLoading ? this.resumePosition : this.store.position
+        this.playAt(this.store.currentIndex, this.store.isLoading ? this.shouldAutoPlay : this.store.isPlaying, true).catch((error: Error) => this.log('EFFECT_RELOAD_FAILED', error.message))
+      })
+    }
     LiveViewController.setPlaybackMode(store.playMode)
     this.uiContext = uiContext
     this.released = false
     this.subscribeSystemControls()
     this.ensureSystemSession().catch(() => {})
+  }
+
+  setPlaybackSpeed(value: number): void {
+    if (!this.store) { return }
+    const option = nearestPlaybackRate(value)
+    if (this.player && ['prepared', 'playing', 'paused', 'completed'].includes(this.player.state)) {
+      this.player.setSpeed(option.speed)
+    } else { this.store.playbackSpeed = option.value }
   }
 
   onAppBackground(): void {
@@ -534,6 +577,11 @@ export class PlayerController {
       this.store?.currentSong.id === song.id && this.store?.currentSong.localUri === song.localUri
   }
 
+  /** 歌词缓存键：节目共用主轨 id 的情况要带上 programId，否则两期节目会串歌词。 */
+  private static lyricKeyOf(song: songItemType): string {
+    return song.id + (song.localUri || '') + (song.programId || '')
+  }
+
   private async writeMetadata(revision: number, song: songItemType, session: MediaSessionApi,
     metadata: SessionMetadata): Promise<void> {
     const job = this.metadataWrites.catch(() => {}).then(async () => {
@@ -575,16 +623,17 @@ export class PlayerController {
         album: song.album || '',
         duration: song.duration || this.store?.duration || 0,
         mediaImage: mediaImage,
-        lyric: this.lyricSongId === song.id + (song.localUri || '') ? this.systemLyric : '',
+        lyric: this.lyricSongId === PlayerController.lyricKeyOf(song) ? this.systemLyric : '',
         previousAssetId: this.store && this.store.queue.length > 1 ? 'previous' : undefined,
         nextAssetId: this.store && this.store.queue.length > 1 ? 'next' : undefined
       }
       await this.writeMetadata(revision, song, session, metadata)
-      if (!song.isDifm && !song.programId) {
+      // 节目（programId）现在也能取到歌词（/voice/lyric），锁屏歌词一并写入
+      if (!song.isDifm) {
         try {
           const response = await SongMetadataCache.lyrics(song)
           if (!this.metadataCurrent(revision, song, session)) { return }
-          this.lyricSongId = song.id + (song.localUri || '')
+          this.lyricSongId = PlayerController.lyricKeyOf(song)
           this.systemLyric = SongMetadataCache.lrc(response)
           metadata.lyric = this.systemLyric
           await this.writeMetadata(revision, song, session, metadata)
@@ -610,7 +659,7 @@ export class PlayerController {
         return
       }
       const elapsedTime = Math.max(0, position !== undefined ? position : (this.store?.position || 0))
-      await session.setPlaybackState(state, elapsedTime, this.sessionLoopMode(), this.store?.currentSong.liked || false)
+      await session.setPlaybackState(state, elapsedTime, this.sessionLoopMode(), this.store?.currentSong.liked || false, this.store?.playbackSpeed || 1)
     } catch (error) {
       this.log('MEDIA_SESSION_STATE_FAILED', error instanceof Error ? error.message : 'unknown error')
     }
@@ -674,6 +723,14 @@ export class PlayerController {
     this.log('CREATE_PLAYER', `generation=${generation} state=${player.state}`)
     player.on('stateChange', (state: media.AVPlayerState) => {
       this.handleStateChange(player, generation, state)
+    })
+    player.on('speedDone', (speed: number) => {
+      if (!this.isCurrentPlayer(player, generation) || !this.store) { return }
+      const option = PLAYBACK_RATES.find((rate) => rate.speed === speed)
+      if (option) {
+        this.store.playbackSpeed = option.value
+        this.syncSystemPlayback(this.store.isPlaying ? SessionPlaybackState.PLAY : SessionPlaybackState.PAUSE)
+      }
     })
     player.on('timeUpdate', (time: number) => {
       if (this.isCurrentPlayer(player, generation) && this.store &&
@@ -760,7 +817,9 @@ export class PlayerController {
       }
       const expectedDuration = this.store.currentSong.duration
       player.loop = false
-      try { player.audioEffectMode = AppSettings.effectsEnabled ? audio.AudioEffectMode.EFFECT_DEFAULT : audio.AudioEffectMode.EFFECT_NONE }
+      try { player.setSpeed(nearestPlaybackRate(this.store.playbackSpeed).speed) }
+      catch (error) { this.store.playbackSpeed = 1; this.log('SPEED_FAILED', String(error)) }
+      try { player.audioEffectMode = !this.effectSource && AppSettings.effectsEnabled ? audio.AudioEffectMode.EFFECT_DEFAULT : audio.AudioEffectMode.EFFECT_NONE }
       catch (error) { this.log('AUDIO_EFFECT_FAILED', String(error)) }
       this.store.duration = Math.max(0, player.duration)
       this.store.isLoading = false
@@ -851,7 +910,8 @@ export class PlayerController {
       const song = this.store.currentSong
       const state: MusicWidgetState = this.store.queue.length ? { songName: song.name, artist: song.author, songId: song.id,
         isPlaying: this.store.isPlaying, liked: song.liked || false, playMode: this.store.playMode,
-        cover: song.img || song.remoteImg || '' } : MusicWidgetService.empty()
+        cover: song.img || song.remoteImg || '', isRoaming: this.store.isRoaming,
+        fmMode: AppSettings.fmMode, fmSubmode: AppSettings.fmSubmode } : MusicWidgetService.empty()
       MusicWidgetService.publish(AppSettings.context, state).catch(() => {})
     }
     AppSettings.savePlayerState(this.store).catch(() => {
@@ -919,6 +979,37 @@ export class PlayerController {
     return resource
   }
 
+  private async attachEffects(player: media.AVPlayer, requestToken: number, song: songItemType,
+    uri: string, fd: number, length: number): Promise<boolean> {
+    const context = AppSettings.context
+    if (!context) { return false }
+    try {
+      await AudioEffectService.init(context)
+      if (!AudioEffectService.enabled()) { return false }
+      const processed = await AudioEffectService.processSource(context, {
+        uri: uri, fd: fd, length: length, duration: song.duration || this.store?.duration || 0
+      })
+      if (requestToken !== this.playRequestToken || this.player !== player || this.store?.currentSong.id !== song.id) {
+        processed.cancel()
+        return true
+      }
+      this.effectSource = processed
+      this.store.effectsApplied = true
+      this.sourceSongId = song.id
+      player.dataSrc = processed.descriptor()
+      return true
+    } catch (error) {
+      if (requestToken !== this.playRequestToken || this.player !== player) { return true }
+      this.effectSource?.cancel()
+      this.effectSource = undefined
+      if (this.store) { this.store.effectsApplied = false }
+      const message = error instanceof Error ? error.message : '音效处理失败'
+      this.log('EFFECT_FALLBACK', message)
+      if (this.store) { this.store.errorMessage = '音效未应用，正在播放原音：' + message }
+      return false
+    }
+  }
+
   async playAt(index: number, autoPlay: boolean = true, forceReload: boolean = false): Promise<void> {
     if (this.released || (!AppSettings.backgroundPlaybackEnabled && !this.foreground)) { return }
     if (!this.store || this.store.queue.length === 0) {
@@ -959,13 +1050,13 @@ export class PlayerController {
     if (!forceReload) {
       this.resumePosition = 0
     }
-    this.store.selectAt(safeIndex, false)
+    this.store.selectAt(safeIndex, forceReload)
     this.store.isLoading = true
     this.store.isPlaying = false
     this.store.errorMessage = ''
     this.persistState()
     this.syncSystemMetadata(song)
-    this.syncSystemPlayback(SessionPlaybackState.PREPARE, 0)
+    this.syncSystemPlayback(SessionPlaybackState.PREPARE, forceReload ? this.store.position : 0)
     let player: media.AVPlayer | undefined
     try {
       player = await this.replacePlayerForSongSwitch(requestToken)
@@ -994,6 +1085,7 @@ export class PlayerController {
           const stat = await fileIo.stat(file.fd)
           if (requestToken !== this.playRequestToken || !this.isCurrentPlayer(player, generation)) { return }
           if (!stat.size) { throw new Error('本地音频文件为空') }
+          if (await this.attachEffects(player, requestToken, song, song.localUri, file.fd, stat.size)) { return }
           this.sourceSongId = song.id
           this.localFiles.set(player, file)
           attached = true
@@ -1007,6 +1099,7 @@ export class PlayerController {
         this.log('STALE_REQUEST', `stage=urlResolved requestToken=${requestToken} activeToken=${this.playRequestToken} targetSongId=${song.id} storeSongId=${this.store?.currentSong.id} generation=${generation} activeGeneration=${this.playerGeneration}`)
         return
       }
+      if (await this.attachEffects(player, requestToken, song, resource.url, -1, resource.size)) { return }
       if (AppSettings.streamingPlaybackEnabled) {
         if (resource.size > 0) {
           // Range-backed streaming: only a bounded window is resident, so a 100 MB+

@@ -91,10 +91,10 @@ class MediaSessionRuntime implements MediaSessionApi {
     await this.session.setAVMetadata(value)
   }
 
-  async setPlaybackState(state: number, position: number, loopMode: number, isFavorite: boolean = false): Promise<void> {
+  async setPlaybackState(state: number, position: number, loopMode: number, isFavorite: boolean = false, speed: number = 1): Promise<void> {
     const value: avSession.AVPlaybackState = {
       state: MediaSessionRuntime.toPlaybackState(state),
-      speed: 1,
+      speed: speed,
       position: {
         elapsedTime: Math.max(0, position),
         updateTime: Date.now()

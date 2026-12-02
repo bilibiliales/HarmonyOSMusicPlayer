@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SongMoreButton } from '../components/SongMoreButton'
 import { HeartLike } from '../components/HeartLike'
 import { SheetSkinFrame } from '../components/SheetSkin'
@@ -162,7 +163,7 @@ export struct AlbumDetail {
       return
     }
     await playerController.setQueue(this.songs, index, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private async playAll(): Promise<void> {
@@ -170,7 +171,7 @@ export struct AlbumDetail {
       return
     }
     await playerController.setQueue(this.songs, 0, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private openArtist(id: string, name: string, picUrl: string = ''): void {

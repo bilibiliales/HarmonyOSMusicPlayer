@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SongMoreButton } from '../components/SongMoreButton'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import {
@@ -415,7 +416,7 @@ export struct ArtistPage {
       return
     }
     await playerController.setQueue(this.topSongs, index, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   /** 译名/别名，用于相似歌手卡片里的浅色括号。 */

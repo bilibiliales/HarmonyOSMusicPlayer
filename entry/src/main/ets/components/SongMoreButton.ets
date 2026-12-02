@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit'
 import { songItemType, playlistType, QualityOption, SongArtist } from '../models/music'
 import { LikeListResponse, OperationResponse, SongDetailResponse, UserPlaylistResponse,
-  mapApiSong, mapPlaylist, ArtistPageParam, AlbumPageParam } from '../models/api'
+  mapApiSong, mapPlaylist, ArtistPageParam, AlbumPageParam, SharePageParam } from '../models/api'
 import { AuthStore } from '../stores/AuthStore'
 import { PlayerStore } from '../stores/PlayerStore'
 import { ApiClient } from '../services/ApiClient'
@@ -127,8 +127,16 @@ export struct SongMoreButton {
         this.panel = 'comments'
       } else if (action === 'share') {
         this.visible = false
-        await SystemShareService.showLink(this.context(), SystemShareService.musicLink({ type: 'song',
-          id: this.target.id, name: this.target.name, img: this.target.img, author: this.target.author }))
+        // 节目要分享节目链接，主轨 id 分享出去会指向一首不相干的歌
+        const programId = this.target.programId
+        const param: SharePageParam = programId ? {
+          type: 'program', id: programId, name: this.target.name,
+          img: this.target.img, author: this.target.author
+        } : {
+          type: 'song', id: this.target.id, name: this.target.name,
+          img: this.target.img, author: this.target.author
+        }
+        await SystemShareService.showLink(this.context(), SystemShareService.musicLink(param))
       } else if (action === 'artists') {
         this.loading = true
         const song = await this.details()

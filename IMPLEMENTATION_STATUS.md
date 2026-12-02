@@ -124,18 +124,103 @@
 - 顺手修正高度单位：图层的 `h` 和 `w` 一样是「按舞台宽度」的百分比，播放页之前当成
   「屏幕高度百分比」，导致实机比预览矮/扁；改用 `aspectRatio(w / h)` 换算，预览即所得。
 
-## 听歌足迹：周期基准与刷新
+## 状态栏歌词：改为应用内实现
 
-- 周期基准回到「不带 endTime 的请求返回的 `endTime`」：offset=0 不传 endTime，
-  往前翻一律从该基准递减（周 −7 天、月 −该月天数），不再用本地日期自己推算——
+- `ohos.permission.SYSTEM_FLOAT_WINDOW` 在 phone / tablet 上不可用（`system_grant` + `system_basic`，
+  第三方签名拿不到），已移除该权限声明，也不再创建 `TYPE_FLOAT` 系统窗口。
+- `StatusLyricsService` 只算「当前该显示哪一行」，把文字和外观写进 `AppStorage`
+  （`statusLyricText` / `statusLyricColor` / `statusLyricFontSize` / …），200 ms 刷一次。
+- 新增 `components/StatusLyricBar.ets`，挂在 `Index` 的 Stack 里、状态栏下方居中：
+  胶囊底 + 毛玻璃 + 单行省略，`HitTestMode.Transparent` 不抢标题栏点击；
+  进详情页由 `NavDestination` 盖住，切到桌面随之不可见，不留任何窗口。
+- 设置页只剩「开关 + 外观」：颜色 / 粗细胶囊 / 字号 / 不透明度 / 最大宽度 / 水平偏移 / 向下微调，
+  带一个和真机同款的预览卡片；`width` 现在表示「最大宽度」，浮条按文字长度自适应。
+
+## 播放页与设置页的紧凑版式
+
+统一原则：能一屏看到多少就摆多少，平板靠「一次显示更多」而不是把卡片拉宽。
+
+- 私人漫游模式选择（`FmModeSelector`）：全部模式改成紧凑网格（手机 2 列、平板 3~5 列，
+  走 `Responsive.columns`），场景模式只留文字——原来按标题猜的图标猜错反而误导；标题字号与留白一起收紧。
+- 音效中心（`AudioEffects`）：预设从整行宽列表改成图标 + 名称 + 状态的网格卡片，分类改成可换行胶囊；
+  均衡器竖向滑杆、按钮、保存行全部收窄高度，平板一屏能看到更多音效。
+- 定时关闭抽成 `components/SleepTimerSheet.ets`：侧边栏与播放页「更多 → 定时关闭」共用同一个面板，
+  六个时长用 `columnsTemplate('1fr 1fr 1fr')` + `rowsTemplate('1fr 1fr')` 锁死 3×2，
+  圆圈直径按网格宽度算、封顶 96vp，平板上整体居中。
+- 「更多」菜单把「播放页底部功能自定义」放到最底下，独立成一颗居中的强调色气泡
+  （胶囊 + 下方小尖角，`CustomizeBubble`），与上面的列表行明确区分、不加分隔线；
+  自定义面板的选项行左侧加图标，底部展示预览改成「图标为主 + 图标下方一行小字」。
+
+## 播放页重复入栈
+
+- 点歌是「先换队列（await）→ 再 push PlayPage」，连点同一条目时几段异步流程都会 push，
+  栈里会叠出多个播放页，返回要按好几次。新增 `services/NavGuard.ets` 统一收口入栈：
+  栈顶已经是 `PlayPage` 就直接忽略，其余情况（包括「播放页 → 百科页 → 播放页」）照常入栈，
+  其他页面不去重。
+- 所有 `pushPathByName('PlayPage', null)` 改为 `NavGuard.openPlay(pageStack)`（19 个文件、23 处），
+  桌面快捷方式回调走 `NavGuard.push()`，同样按名字判定。
+- 兜底：拿不到栈信息（`getAllPathName` 抛错）时照常入栈，避免把用户卡在列表页。
+- 回归脚本 `tools/check_nav_guard.cjs`：连点只入栈一次、播放页-百科-播放页放行、
+  其他页面可重复、异常时放行。
+
+## 播放页分享节目时不再跳详情
+
+- 根因：`shareSong()` 第一行就是 `if (this.isNonCatalogAudio()) { this.openAudioDetails(); return }`，
+  而节目（`programId`）命中「非曲库音频」，于是点分享被当成「打开详情」。
+- 现在节目优先按 `type: 'program'` 走分享面板（链接 `music.163.com/program?id=<programId>`），
+  只有本地文件与私人漫游仍回到对应详情页。
+
+## 节目（声音）歌词
+
+- `/voice/lyric?id=<programId>` 返回 `{ data: { lyricUrl } }`（没有歌词时 `data: null`），
+  真正的歌词是 CDN 上一份 JSON：`{ duration, sents: [{ beg, end, name, speaker, sylls: [...] }] }`，毫秒时间轴。
+- 新增 `services/VoiceLyric.ets`：把 JSON 转成播放页现成的 YRC 文本
+  （`[行开始,行时长](字开始,字时长,0)字…`），按标点把 ASR 的长句切成分句（22 字上限兜底），
+  这样歌词面板、状态栏歌词、锁屏歌词都复用同一条解析链路。
+- `SongMetadataCache.lyrics()` 遇到 `programId` 直接走 `/voice/lyric`，不再查主轨（主轨通常 uncollected）；
+  CDN 请求必须带浏览器 UA，否则 403（curl 默认 UA 就会被拒），http 失败再试 https；
+  结果按节目 id 落盘缓存（`voice_lyrics_<id>.json`），无歌词的节目记为 `nolyric` 并直接提示「这个节目暂无歌词」。
+- 歌词缓存键补上 `programId`（`Play.lyricKey`、`StatusLyricsService`、播控 `lyricSongId`），
+  避免两期节目共用同一主轨 id 时串歌词；播控锁屏歌词不再跳过节目。
+- 回归脚本 `tools/check_voice_lyrics.cjs`：分句、逐字时间、纯标点行丢弃、长句截断、异常输入。
+
+## 拼图模式拖拽修复
+
+- `ForEach` 的 key 从格子序号改成碎片编号：之前用 index 做 key，交换后 ArkUI 认为节点没变，
+  于是数组换了、画面不换，表现为「拖完两块没交换」。
+- 拖拽手势从每块碎片移到最外层 `Stack`（`GestureGroup(Sequence, LongPress, Pan)`），
+  碎片自身不再挂手势，状态刷新不会打断正在进行的拖拽；长按后按 `fingerList.localX/Y` 定位是哪一块。
+- 补了兜底：长按抬起后碎片保持浮起，点另一块也能交换；交换走 180 ms 动画。
+
+## 听歌足迹：默认显示本周 / 本月
+
+- 接口不带 `endTime` 时只回**上一个完整周期**（会出现「本周看到上周、本月看到上月」）。
+  现在 offset=0 一律显式带上当前周期的结束边界：周 = 本周周六 0 点，月 = 本月最后一天 0 点，
+  哪怕这一周/这一个月还没过完，首屏也直接是本周期（`listeningCurrentPeriodEnd`）。
+- 往前翻仍从基准递减（周 −7 天、月 −该月天数），不用本地日期自己推算——
   自算会和接口的周/月切分错位（周起始日、月边界都可能差一天）。
-- `endTime` 先按毫秒传（与接口返回同单位），无数据再退回秒；两次都拿不到就显示暂无。
-- 新增周期校验：返回数据的 `startTime` 必须落在请求的那个周/月里（周给 1.5 天容差），
+- `endTime` 先按毫秒传（与接口返回同单位），无数据再退回秒；当前周期两次都不行时
+  再用「此刻」试一次（有的代理只认当前时间），都拿不到才显示暂无。
+- 周期校验保留：返回数据的 `startTime` 必须落在请求的那个周/月里（周给 1.5 天容差），
   否则视为「该周期暂无」，避免「标题是上周、内容是本周」。
 - 日期网格优先用接口返回的 `startTime`（这份数据的权威周期）；接口没给时用与 endTime 同源的
   `listeningPeriodStart` 兜底，避免标题是 9 月、格子画成 11 月。
 - 下面的整块内容用 `ForEach` + `周期:offset:dataRevision` 做 key 重建，
   避免有参 `@Builder` 复用旧值导致「标题变了、数据没变」。
+
+## 桌面卡片：图标与月卡排版
+
+- 卡片里 `SymbolGlyph` 只认系统符号资源（`sys.symbol.*`），传 `app.media.ic_recommend`
+  会画成空白——截图里只剩一颗红圆点。足迹 / 乐签 / 漫游三张卡统一改成
+  `Image(...).fillColor('#ffffff')`；漫游的四个快捷场景也换成真实系统符号
+  （助眠 `moon`、伤感 `heart`、放松 `waveform`、其余 `music`），不再有空白图标。
+- 月卡日历不再写死 19vp 行高（六行会顶出卡片、最后一行被裁）：改成
+  「标题 + 星期行固定，日期行 `layoutWeight(1)` 均分剩余高度」，圆圈按行高
+  `height('86%') + aspectRatio(1)` 自适应，圈内字号 8；左边信息同步收紧
+  （品牌 18、标题 11、数字 30），数字不再被压成一条黑杠。
+- 月卡顶部的「2026/12」改为取这份数据的实际月份（原先写死本地当月，
+  接口回上月数据时会出现「12 月的日历配 11 月的数据」）；接口明确回 200 但没有数据时
+  清掉缓存的上个周期，避免卡片一直挂着旧数据。
 
 ## 播客：分享面板、分类切换与入口样式
 
@@ -161,3 +246,124 @@
 
 后端默认端口为 `3000`。电脑本机预览可尝试 `http://127.0.0.1:3000`，模拟器通常使用
 `http://10.0.2.2:3000`，真机需填写电脑的局域网地址并确保防火墙允许访问。
+
+## 私人漫游：减少推荐、桌面卡片图标
+
+- 「更多」菜单新增**减少推荐**（`services/RecommendTrash.ets` → `GET /fm_trash?id=`），放在
+  「设为铃声」之后、「播放页底部功能自定义」气泡之前，即菜单**倒数第二项**。
+  只有服务端返回 `code = 200` 才把歌曲 id 写进 `filesDir/fm_trash_reduced.json`
+  （最近 200 条），菜单文案随即变成「已减少推荐 / 已记录」；本地音频、电台节目不走该接口，
+  直接提示不支持。切歌时只读本地记录，不发请求。
+- 桌面漫游卡片的四个场景换成**打包进 `app.media` 的实心图标**（伤感 / 助眠 / 运动 / 通勤，
+  未选中的三个还有一套灰色 `_dim` 变体）。7 个场景图标（含专注、欢快、治愈）都已随包，
+  卡片按标题 + `submode` 在 `musiccard/FmSceneIcon.ets` 里本地映射，**不再为图标请求 CDN**。
+  注意 PNG 的 `fillColor` 不保证生效，所以选中/未选中用两套图而不是运行时染色；
+  卡片里依旧不能用 `SymbolGlyph` 渲染 `app.media`（会空白）。
+- `FmRoamingApi.quickScenes()` 的四个快捷场景改为「伤感 / 助眠 / 运动 / 通勤」优先
+  （这四类都有本地图标），目录里缺哪个就用剩余场景补齐。
+
+## 动态：发布笔记焕新、@ 提及、可见范围
+
+- `PublishEvent` 整页重排：纯圆角卡片式编辑器（26/22/18 三档圆角 + 胶囊按钮），
+  正文 140 字（`/share/resource` 的 `msg` 上限），附件从「只能加歌曲」扩展到
+  **单曲 / 歌单 / MV / 播客**，并支持分享面板带进来的节目、专辑预置。
+  发布参数统一走 `services/ShareResourceType.ets`：`program → djprogram`，
+  纯文字必须显式 `type=noresource`（缺 id 时服务端按 song 解析会失败）。
+- 选歌半模态在没有关键词时**默认展示「我喜欢的音乐」**（`/likelist` + `/song/detail` 前 40 首），
+  搜索时按分类走 `/search`（1 / 1000 / 1004 / 1009）；不再需要先打一个字才能选歌。
+- 正文输入 `@` 立即弹出半模态选人：`/get/userids?nicknames=` 取「昵称 → uid」，
+  选中后从正文里最后一个 `@` 处替换成 `@昵称 `（自动补空格），输入框自动聚焦，
+  插入后光标落到末尾。工具栏另有「提到」胶囊，等价于在文末敲 `@`。
+- 分享面板的「动态分享」不再静默发一条空文案：除动态转发（仍走 `/event/forward`）外，
+  统一进发布笔记页，先补文字、@ 好友再发布；`onPublished` 回调把分享数回写给来源页。
+- 本人发布的动态（动态流卡片与动态详情）的「更多」菜单新增**修改可见范围**
+  （`services/EventPrivacy.ets` → `/event/privacy?evId=&privacy=`，0 所有人 / 1 我关注的人 /
+  6 互相关注的人 / 2 仅自己）。半模态四选一，成功后回写列表并显示可见性徽标，失败保持原值。
+  `UserEventItem` 补了可选 `privacy` 字段，`EventPresentation.copy` 同步透传，避免点赞/删除后被抹掉。
+
+## 编译修复：组件成员不能叫 enabled
+
+ArkTS 的自定义组件继承 `CustomComponent`，它的通用属性方法（`enabled` / `visibility` /
+`opacity` / `id` / `width` ...）已经占用了这些名字。struct 里再声明同名成员会直接编译失败：
+
+```
+10505001 Property 'enabled' in type 'SleepTimerSheet' is not assignable
+to the same property in base type 'CustomComponent'.
+```
+
+- `components/SleepTimerSheet.ets`：`@State enabled` → `@State timerEnabled`（`this.enabled` 9 处同步改名）。
+- `components/StatusLyricBar.ets`：`@StorageProp('statusLyricsEnabled') enabled` → `lyricEnabled`。
+  AppStorage 的 key 仍是 `statusLyricsEnabled`，服务端写入口不用改。
+- 新增 `tools/check_component_members.cjs`：扫描全仓 `@State/@Prop/@Link/@StorageProp/...`
+  成员，命中 32 个通用属性名即失败，顺带锁定这两个组件的改名。这类问题脚本转译发现不了，
+  只有 DevEco 编译才报，所以必须静态拦。
+
+## 拖动交互改版：拼图 / 底部功能排序 / 播放队列
+
+三个地方统一用「长按 → 拖动 → 按位移算落点」的自定义手势，落点计算抽成
+`services/DragReorder.ets` 的 `dragDropIndex(from, offset, step, count)`（纯函数，脚本可测）。
+
+- **拼图（`components/CoverPuzzle.ets`）**：删掉点击选中 / 点击交换（`tapTile`、
+  `clickGuard` 一并移除），只剩长按拖动。拖动过程中把「将要落到的格子」描一圈强调色，
+  松手按碎片中心落点四舍五入换位；长按后没拖动直接抬手会收回浮起状态（`onTouch` 的 Up 兜底，
+  不能挂在 LongPress 的 `onActionEnd` 上——Sequence 里它可能提前触发把拖动打断）。
+- **底部功能自定义（`components/PlayerActionCustomizer.ets`）**：系统 `draggable` + `onDrop`
+  的预览只有一小块，而且 `onDrop` 命中不稳定，表现为「拖了没反应」。改成整卡跟手的
+  Sequence 手势，卡片按 `dragId`（不按 index）标识，避免 ForEach 换位后拿到旧下标；
+  松手按 `CARD_STEP = 60 + 8` 换算槽位，拖动时高亮目标槽位、禁止横向 Scroll 抢手势。
+- **播放队列（`pages/Play.ets`）**：同样从 onDrop 换成整行跟手，`translate` 挂在 ListItem 上，
+  行高 58 作为换算步长，`List.clip(false)` 让浮起的那一行不被裁掉，
+  `enableScrollInteraction(false)` 防止拖动时列表跟着滚；目标行高亮，松手才真正 `moveQueueItem`。
+- 菜单最底部的「播放页底部功能自定义」入口改为**半透明灰底 `rgba(118,118,128,0.58)` + 白字**，
+  去掉旋转 45° 的小尖角，不再使用强调色——它不常用，不该抢视线。
+
+回归：`tools/check_drag_reorder.cjs`（落点函数边界 + 三处手势/复位/整行跟手/入口配色）。
+
+## 听歌足迹改用 realtime 接口
+
+之前用 `/listen/data/report` 自己推 `endTime` 去凑「本周/本月」，口径和接口不一致（还容易翻到上周/上月）。
+现在统一走 `/listen/data/realtime/report?type=week|month`——它返回的就是当前这一期：
+
+```
+{ code, data: { type, startTime, endTime,
+    listenTimeDistributionBlock: { playDuration, listenDays, durationDetails: [{ period, duration, ... }] } } }
+```
+
+- `services/ListeningFootprint.ets` 精简：删掉 `listeningCurrentPeriodEnd` / `listeningPeriodEnd` /
+  `listeningPeriodStart` / `listeningPeriodTitle` / `listeningPeriodOffsetLabel`（周期推算全部不需要了），
+  只保留 `buildListeningPeriod` + 日期/配色工具，新增常量 `LISTEN_FULL_REPORT_HINT = '周日下午 3 点更新'`。
+  `buildListeningPeriod` 直接用接口的 `startTime` 作为这一期第一天（周日 / 1 号），逐日分钟数取
+  `durationDetails`，总时长取 `playDuration`，`listenDays` 只做兜底。
+- `pages/ListeningStats.ets`：只保留「周报 / 月报」两个 tab，点开默认本周，没有左右翻页
+  （realtime 只有当前周期）。周画柱状图、月画日历；图表下面是「完整数据收集中…」提示卡片，
+  副标题写「周日下午 3 点更新」——因为单曲/音乐人/曲风这些维度 realtime 接口不返回，
+  要等服务端每周日下午 3 点汇总。整块详情（Top 单曲、音乐人、曲风、年代、语言、时段分布）随之删除。
+- `services/DesktopWidgetContent.ets`：卡片同样改成 realtime 接口取本月 + 本周，删掉 `fetchReport` /
+  `report` 的 endTime 与秒级重试逻辑；`code=200` 但无 data 时仍然清空对应缓存，避免挂着旧周期。
+  周卡继续画 7 根柱子、月卡继续画日历，只展示本周/本月。
+- 回归 `tools/check_listening_period.cjs` 重写：用接口样例（week 765 分钟 4 天 / month 433 分钟 2 天）
+  验证 7 根柱子、5 行日历、future 标记、总时长与已听天数，并静态断言页面/卡片只用 realtime、
+  不再出现 `endTime` 与旧接口。
+
+## 修复：听歌足迹的历史周 / 历史月要能继续看
+
+上一版为了修「点开显示上周 / 上月」，把周期翻页整套删掉了，结果前面的若干周、若干月都看不了。
+现在改成两条通道并存：
+
+- **当前这一期（offset = 0）**：`GET /listen/data/realtime/report?type=week|month`。
+  它返回的就是本周 / 本月（`startTime` = 周日或 1 号），不存在推错 `endTime` 的问题。
+- **历史周期（offset < 0）**：`GET /listen/data/report?type=&endTime=`，`endTime` 由当前周期边界
+  逐级递减（周 −7 天、月 −该月天数）。边界基准优先用 realtime 返回的 `startTime` 推算
+  （周 +6 天、月取当月最后一天），接口没回来时用本地算出的本周六 / 本月最后一天兜底，
+  所以首屏还没加载完也能直接往前翻。
+- realtime 请求失败时退回同一个 `endTime` 的旧接口，不会因为一个接口挂了就整页空白。
+
+`services/ListeningFootprint.ets` 重新导出 `listeningCurrentPeriodEnd` / `listeningPeriodEnd` /
+`listeningPeriodStart` / `listeningPeriodTitle` / `listeningPeriodOffsetLabel`，
+`pages/ListeningStats.ets` 恢复 `weekOffset` / `monthOffset`（各自独立）、`PeriodNavigator`
+（左右箭头，首尾置灰）、`period:offset` 的请求缓存，以及 `startTime` 的 `matchesPeriod` 校验
+（服务端忽略 `endTime` 时宁可显示暂无，也不张冠李戴）。标题按偏移显示「本周 / 上周 / N 周前」
+「本月 / 上月 / N 个月前」。
+
+页面形状仍是上一轮定的：周只画柱状图、月只画日历，「完整数据收集中…」只出现在当前周期
+（历史周期的完整维度这一版没有铺开）。桌面卡片不变，只取本周 + 本月。

@@ -71,7 +71,7 @@ export class SongQualityService {
     const qualities = await SongQualityService.available(id)
     const levels = SongQualityService.candidates(preferred, qualities)
     if (levels.length === 0) { throw new Error('所选音质及以下档位均无可播放资源') }
-    // 逐级降级：某一档没有可用地址就换下一档（下载链接接口会返回空 url）。
+    // 逐级降级：某一档没有可用地址就换下一档（播放接口可能返回空 url）。
     for (let i = 0; i < levels.length; i++) {
       const resource = await SongQualityService.playbackAtLevel(id, levels[i], preferred)
       if (resource) { return resource }
@@ -79,13 +79,7 @@ export class SongQualityService {
     throw new Error('当前歌曲或账号没有可播放资源')
   }
 
-  /**
-   * 播放地址统一走「获取客户端歌曲下载链接 - 新版」/song/download/url/v1。
-   *
-   * /song/url/v1 已 404；/song/url/v1/302 不返回大小/格式/试听信息，代价太大，已回滚。
-   * 这里拿到的是真实 CDN 地址与完整元数据，因此 Range 流式播放（size > 0）可以照常工作。
-   * 电台节目等没有 song/music/detail 条目的场景也用这个方法，只要 id 有效即可。
-   */
+  /** 获取播放 CDN 地址，保留实际音质、文件大小与试听标记。 */
   static async playbackAtLevel(id: string, level: string, preferred: string = level): Promise<SongAudioResource | undefined> {
     const item = await SongUrlService.resolve(id, level)
     if (!item) { return undefined }
@@ -101,7 +95,7 @@ export class SongQualityService {
     if (levels.length === 0) { throw new Error('所选音质及以下档位均无可下载资源') }
     for (let i = 0; i < levels.length; i++) {
       const level = levels[i]
-      const item = await SongUrlService.resolve(id, level)
+      const item = await SongUrlService.resolveDownload(id, level)
       if (!item || item.freeTrialInfo) { continue }
       return { url: item.url, requestedLevel: preferred, selectedLevel: level,
         actualLevel: item.level || level, size: item.size || 0, type: item.type || '',

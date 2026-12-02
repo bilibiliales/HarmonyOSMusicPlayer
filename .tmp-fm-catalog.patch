@@ -1,0 +1,2099 @@
+﻿diff --git a/app/src/main/java/moe/ouom/neriplayer/core/roaming/NeteaseRoamingRuntime.kt b/app/src/main/java/moe/ouom/neriplayer/core/roaming/NeteaseRoamingRuntime.kt
+new file mode 100644
+index 0000000000..0aaa75352d
+--- /dev/null
++++ b/app/src/main/java/moe/ouom/neriplayer/core/roaming/NeteaseRoamingRuntime.kt
+@@ -0,0 +1,278 @@
++package moe.ouom.neriplayer.core.roaming
++
++import android.os.SystemClock
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.update
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import moe.ouom.neriplayer.core.di.AppContainer
++import moe.ouom.neriplayer.data.traffic.isOfflineModeNow
++import moe.ouom.neriplayer.core.player.PlayerManager
++import moe.ouom.neriplayer.data.model.SongItem
++import moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingCatalog
++import moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingChoice
++import moe.ouom.neriplayer.platform.netease.roaming.NETEASE_ROAMING_BATCH_SIZE
++import moe.ouom.neriplayer.platform.netease.roaming.NeteaseRoamingCatalogParser
++import moe.ouom.neriplayer.platform.netease.roaming.NeteaseRoamingPlanner
++import moe.ouom.neriplayer.ui.viewmodel.tab.parseNeteaseHomeSongs
++
++/** 匿名态一次只给 1 首，允许重试几轮凑批。 */
++private const val ROAMING_MAX_FETCH_ATTEMPTS = 6
++
++/** 目录是运营位数据，缓存一天足够；过期后进页面再刷新。 */
++private const val ROAMING_CATALOG_TTL_MS = 24L * 60L * 60L * 1000L
++
++/** 补货失败后的退避基数，避免每换一首歌就打一次接口。 */
++private const val ROAMING_REFILL_BACKOFF_MS = 30_000L
++
++private const val ROAMING_CANDIDATE_LIMIT = 50
++
++/** 「不喜欢」的持久化位置；只存 ID 列表，不涉及任何账号信息。 */
++private const val ROAMING_PREFS_NAME = "neriplayer_roaming"
++private const val ROAMING_BLOCKED_KEY = "blocked_song_ids"
++
++data class NeteaseRoamingUiState(
++    val loadingCatalog: Boolean = true,
++    val catalog: NeteaseRoamingCatalog = NeteaseRoamingCatalog.fallback(),
++    val selected: NeteaseRoamingChoice? = null,
++    val running: Boolean = false,
++    val busy: Boolean = false,
++    val failed: Boolean = false,
++    val blockedReason: RoamingBlockReason? = null
++)
++
++/** 漫游被拦下的原因；两者都不该在开始后才提示，所以在入口就判。 */
++enum class RoamingBlockReason {
++    OFFLINE,
++    LISTEN_TOGETHER
++}
++
++/**
++ * 漫游的常驻运行体。
++ *
++ * 之所以不放在 ViewModel 里：漫游是要在**离开页面之后继续**的行为。
++ * ViewModel 跟着导航条目销毁，放进去就会出现"退出漫游页 → 队列播完就断"，
++ * 那等于功能没实现。这里挂在进程级，页面只做展示与操作入口。
++ */
++internal object NeteaseRoamingRuntime {
++
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
++    private val planner = NeteaseRoamingPlanner()
++    private val client get() = AppContainer.neteaseClient
++
++    private val _state = MutableStateFlow(NeteaseRoamingUiState())
++    val state: StateFlow<NeteaseRoamingUiState> = _state.asStateFlow()
++
++    private var refillJob: Job? = null
++    private var observerJob: Job? = null
++    private var active = false
++    private var catalogLoadedAtMs = 0L
++
++    init {
++        restoreBlockedSongs()
++        observeListenTogether()
++    }
++
++    /** 屏蔽列表跨进程存续，否则重启后「不喜欢」就失效了。 */
++    private fun restoreBlockedSongs() {
++        val raw = roamingPrefs().getString(ROAMING_BLOCKED_KEY, null) ?: return
++        planner.restoreBlocked(raw.split(',').mapNotNull { it.trim().toLongOrNull() })
++    }
++
++    private fun roamingPrefs() = AppContainer.applicationContext
++        .getSharedPreferences(ROAMING_PREFS_NAME, android.content.Context.MODE_PRIVATE)
++
++    /** 当前这首标为「不喜欢」：加入永久屏蔽、落盘，然后跳到下一首。 */
++    fun blockCurrentSong() {
++        val song = PlayerManager.currentSongFlow.value ?: return
++        planner.blockSong(song.id)
++        roamingPrefs().edit()
++            .putString(ROAMING_BLOCKED_KEY, planner.blockedSongIds().joinToString(","))
++            .apply()
++        // 只有在漫游进行中才顺手跳歌；否则用户在正常听歌时点「不喜欢」
++        // 不应该被强行切走。
++        if (active) PlayerManager.next()
++    }
++
++    fun ensureCatalog(force: Boolean = false) {
++        val fresh = SystemClock.elapsedRealtime() - catalogLoadedAtMs < ROAMING_CATALOG_TTL_MS
++        if (!force && fresh && _state.value.catalog.fallback.not()) return
++        if (_state.value.loadingCatalog && catalogLoadedAtMs > 0L) return
++        scope.launch {
++            _state.update { it.copy(loadingCatalog = true) }
++            val catalog = runCatching {
++                withContext(Dispatchers.IO) {
++                    NeteaseRoamingCatalogParser.parse(client.getRoamingCatalog())
++                }
++            }.getOrElse { NeteaseRoamingCatalog.fallback() }
++            catalogLoadedAtMs = SystemClock.elapsedRealtime()
++            _state.update { state ->
++                state.copy(
++                    loadingCatalog = false,
++                    catalog = catalog,
++                    selected = state.selected ?: catalog.defaultChoice()
++                )
++            }
++        }
++    }
++
++    /**
++     * 拦截条件：
++     * - 离线：漫游每次取歌都要联网，离线开始必然失败
++     * - 一起听房间里：房主才是队列的所有者，两边抢队列会互相覆盖
++     */
++    private fun currentBlockReason(): RoamingBlockReason? {
++        val app = AppContainer.applicationContext
++        if (app.isOfflineModeNow()) return RoamingBlockReason.OFFLINE
++        if (AppContainer.listenTogetherSessionManager.roomState.value != null) {
++            return RoamingBlockReason.LISTEN_TOGETHER
++        }
++        return null
++    }
++
++    /** 进房即停：已经开着的漫游让位给房主。 */
++    private fun observeListenTogether() {
++        scope.launch {
++            AppContainer.listenTogetherSessionManager.roomState.collect { room ->
++                if (room == null) {
++                    _state.update { it.copy(blockedReason = null) }
++                } else if (active) {
++                    stop()
++                    _state.update { it.copy(blockedReason = RoamingBlockReason.LISTEN_TOGETHER) }
++                } else {
++                    _state.update { it.copy(blockedReason = RoamingBlockReason.LISTEN_TOGETHER) }
++                }
++            }
++        }
++    }
++
++    /** 同步加载目录并选中默认档位；失败时返回内置兜底的默认档位。 */
++    private suspend fun loadCatalogOrFallback(): NeteaseRoamingChoice? {
++        val catalog = runCatching {
++            withContext(Dispatchers.IO) {
++                NeteaseRoamingCatalogParser.parse(client.getRoamingCatalog())
++            }
++        }.getOrElse { NeteaseRoamingCatalog.fallback() }
++        catalogLoadedAtMs = SystemClock.elapsedRealtime()
++        val choice = catalog.defaultChoice()
++        _state.update {
++            it.copy(loadingCatalog = false, catalog = catalog, selected = it.selected ?: choice)
++        }
++        return choice
++    }
++
++    fun select(choice: NeteaseRoamingChoice) {
++        if (_state.value.selected?.key == choice.key) return
++        planner.clearPending()
++        _state.update { it.copy(selected = choice, failed = false) }
++    }
++
++    fun start() {
++        val current = _state.value
++        if (current.busy || current.running) return
++        val blocked = currentBlockReason()
++        if (blocked != null) {
++            _state.update { it.copy(blockedReason = blocked, failed = false) }
++            return
++        }
++        scope.launch {
++            _state.update { it.copy(busy = true, failed = false) }
++            // 首页按钮直接开播时目录可能还没拉到，这里补一次再取歌。
++            val choice = _state.value.selected ?: loadCatalogOrFallback()
++            if (choice == null) {
++                _state.update { state -> state.copy(busy = false, failed = true) }
++                return@launch
++            }
++            val songs = runCatching { fetchBatch(choice) }.getOrElse {
++                _state.update { state -> state.copy(busy = false, failed = true) }
++                return@launch
++            }
++            if (songs.isEmpty()) {
++                _state.update { it.copy(busy = false, failed = true) }
++                return@launch
++            }
++            active = true
++            observePlayback()
++            PlayerManager.playPlaylist(songs, 0)
++            _state.update { it.copy(busy = false, running = true) }
++        }
++    }
++
++    fun stop() {
++        active = false
++        planner.reset()
++        refillJob?.cancel()
++        refillJob = null
++        observerJob?.cancel()
++        observerJob = null
++        _state.update { it.copy(running = false) }
++    }
++
++    /**
++     * 播放器换歌是唯一的驱动信号：推进排除窗口，队列见底就补货。
++     * 用"当前歌在队列里的位置"推算剩余量，避免依赖 PlayerManager 的 internal 索引。
++     */
++    private fun observePlayback() {
++        if (observerJob?.isActive == true) return
++        observerJob = scope.launch {
++            PlayerManager.currentSongFlow.collect { song ->
++                if (!active || song == null) return@collect
++                planner.onSongStarted(song.id)
++                val queue = PlayerManager.currentQueueFlow.value
++                val index = queue.indexOfFirst { it.id == song.id }
++                val unplayed = if (index >= 0) queue.size - index - 1 else queue.size
++                if (planner.shouldPrefetch(unplayed) && refillJob?.isActive != true) {
++                    requestRefill()
++                }
++            }
++        }
++    }
++
++    private fun requestRefill() {
++        val choice = _state.value.selected ?: return
++        // 离线时补货必然失败，等下次换歌（可能已恢复网络）再试。
++        if (AppContainer.applicationContext.isOfflineModeNow()) return
++        refillJob = scope.launch {
++            val songs = runCatching { fetchBatch(choice) }.getOrElse {
++                // 失败不打断播放：队列还有存量，退避一段时间再试。
++                kotlinx.coroutines.delay(ROAMING_REFILL_BACKOFF_MS)
++                return@launch
++            }
++            if (songs.isEmpty()) return@launch
++            songs.forEach { song -> PlayerManager.addToQueueEnd(song) }
++        }
++    }
++
++    private suspend fun fetchBatch(choice: NeteaseRoamingChoice): List<SongItem> {
++        val collected = ArrayList<SongItem>(NETEASE_ROAMING_BATCH_SIZE)
++        repeat(ROAMING_MAX_FETCH_ATTEMPTS) {
++            val raw = withContext(Dispatchers.IO) {
++                client.getRoamingSongs(
++                    mode = choice.wireMode,
++                    subMode = choice.wireSubMode,
++                    excludedSongIds = (planner.blockedSongIds() + planner.excludedSongIds())
++                        .distinct()
++                        .takeLast(100),
++                    cascade = choice.cascade,
++                    limit = NETEASE_ROAMING_BATCH_SIZE
++                )
++            }
++            val batch = withContext(Dispatchers.Default) {
++                parseNeteaseHomeSongs(raw, limit = ROAMING_CANDIDATE_LIMIT)
++            }
++            if (batch.isEmpty()) return@repeat
++            val acceptedIds = planner.acceptBatch(batch.map { it.id })
++            if (acceptedIds.isEmpty()) return@repeat
++            val byId = batch.associateBy { it.id }
++            acceptedIds.forEach { id -> byId[id]?.let(collected::add) }
++            if (collected.size >= NETEASE_ROAMING_BATCH_SIZE) return collected
++        }
++        return collected
++    }
++}
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/NeriApp.kt b/app/src/main/java/moe/ouom/neriplayer/ui/NeriApp.kt
+index 0517b57d6f..1313b1b8d9 100644
+--- a/app/src/main/java/moe/ouom/neriplayer/ui/NeriApp.kt
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/NeriApp.kt
+@@ -234,6 +234,7 @@ import kotlin.time.Duration.Companion.milliseconds
+ import moe.ouom.neriplayer.ui.component.common.rememberPredictiveDismissState
+ import moe.ouom.neriplayer.ui.component.common.rememberRevealsUnderlying
+ import moe.ouom.neriplayer.R as AppR
++import moe.ouom.neriplayer.core.roaming.NeteaseRoamingRuntime
+ 
+ private val EmptyLauncherShortcutRequestFlow =
+     MutableStateFlow<LauncherShortcutRequest?>(null)
+@@ -1488,6 +1489,7 @@ private fun NeriAppContent(
+                         LocalHomeOpenSearch provides { navigateToMainTab(Destinations.Explore.route) }
+                     ) {
+                     HomeHostScreen(
++                        onOpenRoaming = { NeteaseRoamingRuntime.start() },
+                         showContinueCard = showHomeContinueCard,
+                         showTrendingCard = showHomeTrendingCard,
+                         showRadarCard = showHomeRadarCard,
+@@ -1856,6 +1858,7 @@ private fun NeriAppContent(
+                     ) {
+                         NowPlayingScreen(
+                             onNavigateUp = { showNowPlaying = false },
++                            onOpenRoaming = { NeteaseRoamingRuntime.start() },
+                             onPhoneLandscapeBack = onPhoneLandscapeBack,
+                             onOpenCurrentPlaybackSource = onOpenCurrentPlaybackSource,
+                             showLyricsScreen = showNowPlayingLyrics,
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/navigation/AppNavigationGraph.kt b/app/src/main/java/moe/ouom/neriplayer/ui/navigation/AppNavigationGraph.kt
+index 0f26c17da1..c17bc75f0c 100644
+--- a/app/src/main/java/moe/ouom/neriplayer/ui/navigation/AppNavigationGraph.kt
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/navigation/AppNavigationGraph.kt
+@@ -51,6 +51,8 @@ import moe.ouom.neriplayer.ui.viewmodel.tab.AlbumSummary
+ import moe.ouom.neriplayer.ui.viewmodel.tab.BiliPlaylist
+ import moe.ouom.neriplayer.ui.viewmodel.tab.PlaylistSummary
+ import moe.ouom.neriplayer.ui.viewmodel.tab.YouTubeMusicPlaylist
++import moe.ouom.neriplayer.ui.screen.roaming.NETEASE_ROAMING_ROUTE
++import moe.ouom.neriplayer.ui.screen.roaming.RoamingScreen
+ 
+ internal val navigationGson: Gson by lazy(LazyThreadSafetyMode.PUBLICATION) { Gson() }
+ 
+@@ -203,6 +205,10 @@ private fun NavGraphBuilder.registerLibraryAndUtilityRoutes(
+     mediaActions: AppNavigationMediaActions,
+     onSongClick: (List<SongItem>, Int) -> Unit,
+ ) {
++    composable(NETEASE_ROAMING_ROUTE) {
++        RoamingScreen(onBack = { navController.popBackStack() })
++    }
++
+     registerExploreLibraryTabsRoutes(presentation.coherentFeedbackEnabled)
+     registerLibraryDetailRoutes(
+         navController, presentation.coherentFeedbackEnabled, presentation.offlineMode,
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/screen/host/HomeHostScreen.kt b/app/src/main/java/moe/ouom/neriplayer/ui/screen/host/HomeHostScreen.kt
+index 3513680d71..625687976d 100644
+--- a/app/src/main/java/moe/ouom/neriplayer/ui/screen/host/HomeHostScreen.kt
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/screen/host/HomeHostScreen.kt
+@@ -173,6 +173,7 @@ internal fun HomeHostScreen(
+     homeUsageEntries: List<UsageEntry> = emptyList(),
+     homeUsageLoaded: Boolean = true,
+     offlineMode: Boolean = false,
++    onOpenRoaming: () -> Unit = {},
+     runtimeState: HomeHostRuntimeState = rememberHomeHostRuntimeState(),
+     onSongClick: (List<SongItem>, Int) -> Unit = { _, _ -> },
+     onSongClickWithSourceRoute: (List<SongItem>, Int, String?) -> Unit = { songs, index, _ ->
+@@ -410,6 +411,7 @@ internal fun HomeHostScreen(
+                                 usageEntries = homeUsageEntries,
+                                 usageLoaded = homeUsageLoaded,
+                                 offlineMode = offlineMode,
++                                onOpenRoaming = onOpenRoaming,
+                                 continuePagerPage = runtimeState.continuePagerPage,
+                                 onContinuePagerPageChanged = { page ->
+                                     runtimeState.continuePagerPage = page
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingRoamingBar.kt b/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingRoamingBar.kt
+new file mode 100644
+index 0000000000..11cf09bd83
+--- /dev/null
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingRoamingBar.kt
+@@ -0,0 +1,124 @@
++package moe.ouom.neriplayer.ui.screen.nowplaying
++
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.lazy.LazyRow
++import androidx.compose.foundation.lazy.items
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.FilterChip
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import moe.ouom.neriplayer.R as AppR
++import moe.ouom.neriplayer.core.roaming.NeteaseRoamingRuntime
++import moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingChoice
++
++/**
++ * 播放页里的漫游控制条。
++ *
++ * 只有漫游进行中才渲染——平时播放页看不到它，符合"漫游是一种播放模式"的语义：
++ * 开启后多出一组控件，关闭后整组消失。
++ */
++@Composable
++internal fun NowPlayingRoamingBar(modifier: Modifier = Modifier) {
++    val state by NeteaseRoamingRuntime.state.collectAsStateWithLifecycle()
++    if (!state.running) return
++
++    var showPicker by remember { mutableStateOf(false) }
++
++    Row(
++        modifier = modifier
++            .fillMaxWidth()
++            .padding(horizontal = 4.dp),
++        horizontalArrangement = Arrangement.SpaceBetween,
++        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
++    ) {
++        TextButton(onClick = { showPicker = true }) {
++            Text(
++                text = stringResource(AppR.string.roaming_title) + " · " +
++                        roamingBarLabel(state.selected),
++                style = MaterialTheme.typography.labelLarge
++            )
++        }
++        TextButton(onClick = { NeteaseRoamingRuntime.stop() }) {
++            Text(
++                text = stringResource(AppR.string.roaming_stop),
++                style = MaterialTheme.typography.labelLarge
++            )
++        }
++    }
++
++    if (showPicker) {
++        RoamingChoiceDialog(
++            choices = state.catalog.choices,
++            selectedKey = state.selected?.key,
++            onSelect = {
++                NeteaseRoamingRuntime.select(it)
++                showPicker = false
++            },
++            onDismiss = { showPicker = false }
++        )
++    }
++}
++
++@Composable
++private fun RoamingChoiceDialog(
++    choices: List<NeteaseRoamingChoice>,
++    selectedKey: String?,
++    onSelect: (NeteaseRoamingChoice) -> Unit,
++    onDismiss: () -> Unit
++) {
++    AlertDialog(
++        onDismissRequest = onDismiss,
++        confirmButton = {
++            TextButton(onClick = onDismiss) {
++                Text(text = stringResource(AppR.string.roaming_stop))
++            }
++        },
++        title = { Text(text = stringResource(AppR.string.roaming_title)) },
++        text = {
++            Column(modifier = Modifier.fillMaxWidth()) {
++                Text(
++                    text = stringResource(AppR.string.roaming_mode_section),
++                    style = MaterialTheme.typography.labelMedium
++                )
++                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                    items(choices, key = { it.key }) { choice ->
++                        FilterChip(
++                            selected = choice.key == selectedKey,
++                            onClick = { onSelect(choice) },
++                            label = { Text(roamingBarLabel(choice)) }
++                        )
++                    }
++                }
++            }
++        }
++    )
++}
++
++@Composable
++private fun roamingBarLabel(choice: NeteaseRoamingChoice?): String {
++    if (choice == null) return stringResource(AppR.string.roaming_title)
++    if (choice.title.isNotBlank()) return choice.title
++    return when (choice.code) {
++        "NIGHT_EMO" -> stringResource(AppR.string.roaming_scene_night_emo)
++        "EXERCISE" -> stringResource(AppR.string.roaming_scene_exercise)
++        "SLEEP_HELP" -> stringResource(AppR.string.roaming_scene_sleep)
++        "RELAX" -> stringResource(AppR.string.roaming_scene_relax)
++        "FOCUS" -> stringResource(AppR.string.roaming_scene_focus)
++        "COMMUTE" -> stringResource(AppR.string.roaming_scene_commute)
++        else -> choice.code
++    }
++}
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingScreen.kt b/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingScreen.kt
+index 90724b436f..d865220bbf 100644
+--- a/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingScreen.kt
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingScreen.kt
+@@ -115,6 +115,7 @@ import moe.ouom.neriplayer.core.download.ManagedDownloadStorage
+ import moe.ouom.neriplayer.data.model.download.DownloadTask
+ import moe.ouom.neriplayer.core.download.presentation.shouldHideRemoteDownloadAction
+ import moe.ouom.neriplayer.core.player.PlayerManager
++import moe.ouom.neriplayer.core.roaming.NeteaseRoamingRuntime
+ import moe.ouom.neriplayer.data.model.playback.PlaybackAudioSource
+ import moe.ouom.neriplayer.data.model.playback.queue.PlayerQueueDisplayState
+ import moe.ouom.neriplayer.data.model.playback.forSource
+@@ -466,6 +467,7 @@ private fun NowPlayingImmersivePortraitLayout(
+ @Composable
+ fun NowPlayingScreen(
+     onNavigateUp: () -> Unit,
++    onOpenRoaming: () -> Unit = {},
+     onOpenCurrentPlaybackSource: (() -> Unit)? = null,
+     showLyricsScreen: Boolean,
+     onShowLyricsScreenChange: (Boolean) -> Unit,
+@@ -980,7 +982,10 @@ fun NowPlayingScreen(
+     val phoneLandscape = isNowPlayingPhoneLandscape(isLandscape, configuration.smallestScreenWidthDp)
+     val tabletLandscape = isLandscape && !phoneLandscape
+     // 平板横屏始终同时呈现封面与完整歌词，保留的手机页状态不能多消费一次返回
+-    val effectiveShowLyricsScreen = showLyricsScreen && !tabletLandscape
++    // 小屏（含手表）上关闭封面页歌词后，独立歌词页也一并禁用：
++    // 这类设备资源紧张，两个开关分开管会让用户误以为没生效。
++    val lyricsScreenAllowed = nowPlayingCoverLyricsEnabled || !useCompactPortraitLayout
++    val effectiveShowLyricsScreen = showLyricsScreen && !tabletLandscape && lyricsScreenAllowed
+ 
+     LaunchedEffect(Unit) { contentVisible = true }
+     LaunchedEffect(currentSong?.id) { showQualitySwitchDialog = false }
+@@ -1284,6 +1289,7 @@ fun NowPlayingScreen(
+                             }
+ 
+                             val mainPlaybackControls: @Composable () -> Unit = {
++                                NowPlayingRoamingBar(modifier = Modifier.fillMaxWidth())
+                                 BoxWithConstraints(
+                                     modifier = Modifier.fillMaxWidth(),
+                                     contentAlignment = Alignment.Center
+@@ -1810,7 +1816,9 @@ fun NowPlayingScreen(
+                                         onEnterArtist = onEnterArtist,
+                                         onEnterPlaylist = onEnterPlaylist,
+                                         // 更多面板已收起，这里直接打开原生评论面板。
+-                                        onOpenComments = { showCommentSheet = true }
++                                        onOpenComments = { showCommentSheet = true },
++                                        onOpenRoaming = onOpenRoaming,
++                                        onBlockSong = { NeteaseRoamingRuntime.blockCurrentSong() }
+                                     ),
+                                     snackbarHostState = snackbarHostState,
+                                     fontSettings = MoreOptionsFontSettings(
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingSecondaryActions.kt b/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingSecondaryActions.kt
+index 0d18519097..332189930b 100644
+--- a/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingSecondaryActions.kt
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/NowPlayingSecondaryActions.kt
+@@ -493,7 +493,9 @@ private class MoreOptionsMainActions(
+     private val onShowSongDetails: (SongItem) -> Unit,
+     private val onShowQualitySwitch: () -> Unit,
+     private val onEnterAlbum: (AlbumSummary) -> Unit,
+-    private val onNavigateUp: () -> Unit
++    private val onNavigateUp: () -> Unit,
++    private val onOpenRoamingAction: () -> Unit = {},
++    private val onBlockSongAction: () -> Unit = {}
+ ) {
+     val onOpenSearch: () -> Unit = { owner.open(MoreOptionsPage.SEARCH) }
+     val onOpenEditInfo: () -> Unit = { owner.open(MoreOptionsPage.EDIT_INFO) }
+@@ -502,6 +504,10 @@ private class MoreOptionsMainActions(
+     val onOpenBiliVideoSkip: () -> Unit = { owner.open(MoreOptionsPage.BILI_VIDEO_SKIP) }
+     val onOpenBiliCcSubtitle: () -> Unit = { owner.open(MoreOptionsPage.BILI_CC_SUBTITLE) }
+     val onOpenListenTogether: () -> Unit = { owner.open(MoreOptionsPage.LISTEN_TOGETHER) }
++    val onOpenRoaming: () -> Unit = {
++        owner.dismiss { onOpenRoamingAction() }
++    }
++    val onBlockSong: () -> Unit = { owner.dismiss { onBlockSongAction() } }
+     val onOpenEncyclopedia: () -> Unit = { owner.open(MoreOptionsPage.ENCYCLOPEDIA) }
+     val onShowDetails: () -> Unit = { owner.dismiss { onShowSongDetails(originalSong) } }
+     val onShowQuality: () -> Unit = { owner.dismiss(onShowQualitySwitch) }
+@@ -547,7 +553,11 @@ class MoreOptionsSheetNavigation(
+     val onEnterArtist: (NeteaseArtistSummary) -> Unit = {},
+     val onEnterPlaylist: (PlaylistSummary) -> Unit = {},
+     /** 百科页「查看全部评论」：先关掉更多面板，再由宿主打开原生评论面板。 */
+-    val onOpenComments: (CommentSource) -> Unit = {}
++    val onOpenComments: (CommentSource) -> Unit = {},
++    /** 打开漫游页；网易云音源才有意义，宿主负责路由。 */
++    val onOpenRoaming: () -> Unit = {},
++    /** 把当前歌加入漫游屏蔽名单。 */
++    val onBlockSong: () -> Unit = {}
+ )
+ 
+ @OptIn(ExperimentalMaterial3Api::class)
+@@ -615,7 +625,8 @@ private fun MoreOptionsSheetContent(
+ 
+     val mainActions = MoreOptionsMainActions(
+         session.owner, originalSong, navigation.onShowSongDetails,
+-        navigation.onShowQualitySwitch, navigation.onEnterAlbum, navigation.onNavigateUp
++        navigation.onShowQualitySwitch, navigation.onEnterAlbum, navigation.onNavigateUp,
++        navigation.onOpenRoaming, navigation.onBlockSong
+     )
+ 
+     MoreOptionsSheetSurface(session.owner, session.sheetState, snackbarHostState) {
+@@ -1201,6 +1212,8 @@ private fun MoreOptionsMainPageContent(
+         onOpenBiliVideoSkip = actions.onOpenBiliVideoSkip,
+         onOpenBiliCcSubtitle = actions.onOpenBiliCcSubtitle,
+         onOpenListenTogether = actions.onOpenListenTogether,
++        onOpenRoaming = actions.onOpenRoaming,
++        onBlockSong = actions.onBlockSong,
+         onOpenEncyclopedia = actions.onOpenEncyclopedia,
+         onShowSongDetails = actions.onShowDetails,
+         onShowQualitySwitch = actions.onShowQuality,
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/actions/MoreOptionsMainContent.kt b/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/actions/MoreOptionsMainContent.kt
+index fa1459fd8d..52bab08f06 100644
+--- a/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/actions/MoreOptionsMainContent.kt
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/screen/nowplaying/actions/MoreOptionsMainContent.kt
+@@ -32,8 +32,10 @@ import androidx.compose.foundation.rememberScrollState
+ import androidx.compose.foundation.verticalScroll
+ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.outlined.BarChart
++import androidx.compose.material.icons.outlined.Block
+ import androidx.compose.material.icons.outlined.Download
+ import androidx.compose.material.icons.outlined.Edit
++import androidx.compose.material.icons.outlined.Explore
+ import androidx.compose.material.icons.outlined.FormatSize
+ import androidx.compose.material.icons.outlined.Headphones
+ import androidx.compose.material.icons.outlined.Info
+@@ -145,6 +147,8 @@ internal fun MoreOptionsMainContent(
+     onOpenBiliVideoSkip: () -> Unit,
+     onOpenBiliCcSubtitle: () -> Unit,
+     onOpenListenTogether: () -> Unit,
++    onOpenRoaming: () -> Unit = {},
++    onBlockSong: () -> Unit = {},
+     onOpenEncyclopedia: () -> Unit,
+     onShowSongDetails: () -> Unit,
+     onShowQualitySwitch: () -> Unit,
+@@ -233,6 +237,18 @@ internal fun MoreOptionsMainContent(
+                 } else null,
+                 onClick = onOpenListenTogether
+             )
++            MoreOptionsItem(
++                title = stringResource(AppR.string.roaming_title),
++                icon = Icons.Outlined.Explore,
++                hue = MoreHueIndigo,
++                onClick = onOpenRoaming
++            )
++            MoreOptionsItem(
++                title = stringResource(AppR.string.roaming_dislike),
++                icon = Icons.Outlined.Block,
++                hue = MoreHueRed,
++                onClick = onBlockSong
++            )
+         }
+     }
+ }
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/screen/roaming/RoamingScreen.kt b/app/src/main/java/moe/ouom/neriplayer/ui/screen/roaming/RoamingScreen.kt
+new file mode 100644
+index 0000000000..81e4f03572
+--- /dev/null
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/screen/roaming/RoamingScreen.kt
+@@ -0,0 +1,248 @@
++package moe.ouom.neriplayer.ui.screen.roaming
++
++/*
++ * NeriPlayer - A unified Android player for streaming music and videos from multiple online platforms.
++ * Copyright (C) 2025-2025 NeriPlayer developers
++ * https://github.com/cwuom/NeriPlayer
++ *
++ * This software is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This software is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this software.
++ * If not, see <https://www.gnu.org/licenses/>.
++ *
++ * File: moe.ouom.neriplayer.ui.screen.roaming/RoamingScreen
++ * Created: 2025/11/20
++ */
++
++import android.app.Application
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.PaddingValues
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.lazy.LazyRow
++import androidx.compose.foundation.lazy.items
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.automirrored.filled.ArrowBack
++import androidx.compose.material3.Button
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.FilterChip
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Scaffold
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.material3.TopAppBar
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.unit.dp
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import androidx.lifecycle.viewmodel.compose.viewModel
++import androidx.lifecycle.viewmodel.initializer
++import androidx.lifecycle.viewmodel.viewModelFactory
++import moe.ouom.neriplayer.R as AppR
++import moe.ouom.neriplayer.core.player.PlayerManager
++import moe.ouom.neriplayer.core.roaming.RoamingBlockReason
++import moe.ouom.neriplayer.ui.navigation.LocalMiniPlayerHeight
++import moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingChoice
++import moe.ouom.neriplayer.ui.theme.NeriDesign
++import moe.ouom.neriplayer.ui.viewmodel.roaming.NeteaseRoamingViewModel
++
++/** 漫游页路由；与 Destinations 里的 tab 路由区分开，避免影响导航栏枚举。 */
++const val NETEASE_ROAMING_ROUTE: String = "netease_roaming"
++
++/**
++ * 漫游页。
++ *
++ * 交互只有三件事：选档位、开始、结束。真正的"一直放下去"由 ViewModel 观察队列完成，
++ * 这里不持有任何播放状态，避免和 NowPlaying 抢状态。
++ */
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++fun RoamingScreen(onBack: () -> Unit) {
++    val context = LocalContext.current
++    val appContext = context.applicationContext
++    val vm: NeteaseRoamingViewModel = viewModel(
++        factory = viewModelFactory {
++            initializer {
++                NeteaseRoamingViewModel(appContext as Application)
++            }
++        }
++    )
++    val state by vm.uiState.collectAsStateWithLifecycle()
++    val currentSong by PlayerManager.currentSongFlow.collectAsStateWithLifecycle()
++
++    Scaffold(
++        topBar = {
++            TopAppBar(
++                title = { Text(text = stringResource(AppR.string.roaming_title)) },
++                navigationIcon = {
++                    IconButton(onClick = onBack) {
++                        Icon(
++                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
++                            contentDescription = stringResource(AppR.string.roaming_stop)
++                        )
++                    }
++                }
++            )
++        }
++    ) { innerPadding ->
++        Column(
++            modifier = Modifier
++                .fillMaxSize()
++                .padding(innerPadding)
++                .verticalScroll(rememberScrollState())
++                .padding(horizontal = NeriDesign.tokens.pageHorizontalPadding)
++                .padding(bottom = LocalMiniPlayerHeight.current + 24.dp),
++            verticalArrangement = Arrangement.spacedBy(NeriDesign.tokens.sectionSpacing)
++        ) {
++            Text(
++                text = stringResource(AppR.string.roaming_hint),
++                style = MaterialTheme.typography.bodyMedium,
++                color = MaterialTheme.colorScheme.onSurfaceVariant
++            )
++
++            if (state.loadingCatalog) {
++                Text(
++                    text = stringResource(AppR.string.roaming_idle),
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant
++                )
++            } else {
++                ChoiceRow(
++                    title = stringResource(AppR.string.roaming_mode_section),
++                    choices = state.catalog.modes,
++                    selectedKey = state.selected?.key,
++                    onSelect = vm::select
++                )
++                if (state.catalog.scenes.isNotEmpty()) {
++                    ChoiceRow(
++                        title = stringResource(AppR.string.roaming_scene_section),
++                        choices = state.catalog.scenes,
++                        selectedKey = state.selected?.key,
++                        onSelect = vm::select
++                    )
++                }
++                if (state.catalog.fallback) {
++                    Text(
++                        text = stringResource(AppR.string.roaming_fallback_catalog),
++                        style = MaterialTheme.typography.labelSmall,
++                        color = MaterialTheme.colorScheme.onSurfaceVariant
++                    )
++                }
++            }
++
++            Spacer(modifier = Modifier.height(8.dp))
++
++            if (state.running) {
++                Text(
++                    text = stringResource(AppR.string.roaming_running),
++                    style = MaterialTheme.typography.titleMedium
++                )
++                currentSong?.let { song ->
++                    Text(
++                        text = "${song.name} · ${song.artist}",
++                        style = MaterialTheme.typography.bodyMedium,
++                        color = MaterialTheme.colorScheme.onSurfaceVariant
++                    )
++                }
++            }
++
++            state.blockedReason?.let { reason ->
++                Text(
++                    text = stringResource(
++                        when (reason) {
++                            RoamingBlockReason.OFFLINE -> AppR.string.roaming_blocked_offline
++                            RoamingBlockReason.LISTEN_TOGETHER ->
++                                AppR.string.roaming_blocked_listen_together
++                        }
++                    ),
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant
++                )
++            }
++
++            if (state.failed) {
++                Text(
++                    text = stringResource(AppR.string.roaming_error),
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.error
++                )
++            }
++
++            Button(
++                onClick = { if (state.running) vm.stop() else vm.start() },
++                enabled = !state.busy && state.selected != null && state.blockedReason == null,
++                modifier = Modifier.fillMaxWidth()
++            ) {
++                Text(
++                    text = stringResource(
++                        if (state.running) AppR.string.roaming_stop else AppR.string.roaming_start
++                    )
++                )
++            }
++        }
++    }
++}
++
++@Composable
++private fun roamingChoiceLabel(choice: NeteaseRoamingChoice): String {
++    if (choice.title.isNotBlank()) return choice.title
++    // 兜底目录没有标题，六个已知场景用本地文案，未知代号才退化显示原始 code。
++    return when (choice.code) {
++        "NIGHT_EMO" -> stringResource(AppR.string.roaming_scene_night_emo)
++        "EXERCISE" -> stringResource(AppR.string.roaming_scene_exercise)
++        "SLEEP_HELP" -> stringResource(AppR.string.roaming_scene_sleep)
++        "RELAX" -> stringResource(AppR.string.roaming_scene_relax)
++        "FOCUS" -> stringResource(AppR.string.roaming_scene_focus)
++        "COMMUTE" -> stringResource(AppR.string.roaming_scene_commute)
++        else -> choice.code
++    }
++}
++
++@Composable
++private fun ChoiceRow(
++    title: String,
++    choices: List<NeteaseRoamingChoice>,
++    selectedKey: String?,
++    onSelect: (NeteaseRoamingChoice) -> Unit
++) {
++    if (choices.isEmpty()) return
++    Column(modifier = Modifier.fillMaxWidth()) {
++        Text(
++            text = title,
++            style = MaterialTheme.typography.labelLarge,
++            color = MaterialTheme.colorScheme.onSurfaceVariant
++        )
++        LazyRow(
++            horizontalArrangement = Arrangement.spacedBy(8.dp),
++            contentPadding = PaddingValues(vertical = 4.dp)
++        ) {
++            items(items = choices, key = { it.key }) { choice ->
++                FilterChip(
++                    selected = choice.key == selectedKey,
++                    onClick = { onSelect(choice) },
++                    label = { Text(text = roamingChoiceLabel(choice)) }
++                )
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/screen/tab/home/HomeScreen.kt b/app/src/main/java/moe/ouom/neriplayer/ui/screen/tab/home/HomeScreen.kt
+index 8ec4cc21cc..050d8f47e7 100644
+--- a/app/src/main/java/moe/ouom/neriplayer/ui/screen/tab/home/HomeScreen.kt
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/screen/tab/home/HomeScreen.kt
+@@ -25,6 +25,7 @@ package moe.ouom.neriplayer.ui.screen.tab.home
+ 
+ import moe.ouom.neriplayer.ui.i18n.UiText
+ import moe.ouom.neriplayer.ui.i18n.asString
++import moe.ouom.neriplayer.R as AppR
+ import moe.ouom.neriplayer.ui.theme.NeriDesign
+ import moe.ouom.neriplayer.ui.theme.neriRoundedShape
+ import moe.ouom.neriplayer.ui.screen.playlist.FavoriteSongLookup
+@@ -81,6 +82,7 @@ import androidx.compose.material3.LargeTopAppBar
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.SnackbarHostState
+ import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
+ import androidx.compose.material3.TopAppBarDefaults
+ import androidx.compose.material3.TopAppBarState
+ import androidx.compose.runtime.Composable
+@@ -191,7 +193,8 @@ fun HomeScreen(
+     onBiliMusicRankMore: (BiliMusicRankType) -> Unit = {},
+     onBiliMusicHotMore: () -> Unit = {},
+     onBiliMusicRankPlay: (List<BiliVideoItem>, Int) -> Unit = { _, _ -> },
+-    onBiliMusicHotPlay: (List<BiliVideoItem>, Int) -> Unit = { _, _ -> }
++    onBiliMusicHotPlay: (List<BiliVideoItem>, Int) -> Unit = { _, _ -> },
++    onOpenRoaming: () -> Unit = {}
+ ) {
+     val context = LocalContext.current
+     val appContext = remember(context) { context.applicationContext }
+@@ -777,6 +780,14 @@ fun HomeScreen(
+                                 }
+                             }
+                         } else {
++                            item(
++                                key = registerGridItemKey("home:roaming-entry"),
++                                span = { GridItemSpan(maxLineSpan) }
++                            ) {
++                                TextButton(onClick = onOpenRoaming) {
++                                    Text(text = stringResource(AppR.string.roaming_entry))
++                                }
++                            }
+                             if (showNeteaseRadar) {
+                                 ui.radarSongSections
+                                     .filter { it.source == NeteaseHomeSongSource.PERSONAL_RADAR }
+@@ -795,7 +806,8 @@ fun HomeScreen(
+                                         favoriteSongLookup = favoriteSongLookup,
+                                         onFavoriteToggle = ::toggleHomeSongFavorite,
+                                         onShowSnackbar = showHomeSnackbar,
+-                                        offlineMode = offlineMode
++                                        offlineMode = offlineMode,
++                                        onOpenRoaming = onOpenRoaming,
+                                     )
+                                 }
+ 
+@@ -854,7 +866,8 @@ fun HomeScreen(
+                                             favoriteSongLookup = favoriteSongLookup,
+                                             onFavoriteToggle = ::toggleHomeSongFavorite,
+                                             onShowSnackbar = showHomeSnackbar,
+-                                            offlineMode = offlineMode
++                                            offlineMode = offlineMode,
++                                            onOpenRoaming = onOpenRoaming,
+                                         )
+                                     }
+                             }
+@@ -880,7 +893,8 @@ fun HomeScreen(
+                                         favoriteSongLookup = favoriteSongLookup,
+                                         onFavoriteToggle = ::toggleHomeSongFavorite,
+                                         onShowSnackbar = showHomeSnackbar,
+-                                        offlineMode = offlineMode
++                                        offlineMode = offlineMode,
++                                        onOpenRoaming = onOpenRoaming,
+                                     )
+                                 }
+                             }
+@@ -960,7 +974,8 @@ private fun LazyGridScope.addNeteaseSongSection(
+     favoriteSongLookup: FavoriteSongLookup,
+     onFavoriteToggle: (SongItem, Boolean) -> Unit,
+     onShowSnackbar: (String) -> Unit,
+-    offlineMode: Boolean
++    offlineMode: Boolean,
++    onOpenRoaming: (() -> Unit)? = null
+ ) {
+     item(
+         key = registerKey("$sectionKey:header"),
+@@ -1002,7 +1017,8 @@ private fun LazyGridScope.addNeteasePlaylistSection(
+     favoriteKeys: Set<String>,
+     onItemClick: (PlaylistSummary) -> Unit,
+     onShowSnackbar: (String) -> Unit,
+-    offlineMode: Boolean
++    offlineMode: Boolean,
++    onOpenRoaming: (() -> Unit)? = null
+ ) {
+     item(
+         key = registerKey("$sectionKey:header"),
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/viewmodel/roaming/NeteaseRoamingViewModel.kt b/app/src/main/java/moe/ouom/neriplayer/ui/viewmodel/roaming/NeteaseRoamingViewModel.kt
+new file mode 100644
+index 0000000000..40a91ecfe6
+--- /dev/null
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/viewmodel/roaming/NeteaseRoamingViewModel.kt
+@@ -0,0 +1,33 @@
++package moe.ouom.neriplayer.ui.viewmodel.roaming
++
++import android.app.Application
++import androidx.lifecycle.AndroidViewModel
++import kotlinx.coroutines.flow.StateFlow
++import moe.ouom.neriplayer.core.roaming.NeteaseRoamingRuntime
++import moe.ouom.neriplayer.core.roaming.NeteaseRoamingUiState
++import moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingChoice
++
++/**
++ * 漫游页的状态入口，只做转发。
++ *
++ * 真正的状态机在 [NeteaseRoamingRuntime]：它必须活得比这个 ViewModel 更久，
++ * 否则用户退出漫游页就会断流。
++ */
++class NeteaseRoamingViewModel(application: Application) : AndroidViewModel(application) {
++
++    val uiState: StateFlow<NeteaseRoamingUiState> = NeteaseRoamingRuntime.state
++
++    init {
++        NeteaseRoamingRuntime.ensureCatalog()
++    }
++
++    fun select(choice: NeteaseRoamingChoice) = NeteaseRoamingRuntime.select(choice)
++
++    fun start() = NeteaseRoamingRuntime.start()
++
++    fun stop() = NeteaseRoamingRuntime.stop()
++
++    fun blockCurrentSong() = NeteaseRoamingRuntime.blockCurrentSong()
++
++    fun refreshCatalog() = NeteaseRoamingRuntime.ensureCatalog(force = true)
++}
+diff --git a/app/src/main/java/moe/ouom/neriplayer/ui/viewmodel/tab/NeteaseHomeRecommendations.kt b/app/src/main/java/moe/ouom/neriplayer/ui/viewmodel/tab/NeteaseHomeRecommendations.kt
+index eddc0059da..b996338051 100644
+--- a/app/src/main/java/moe/ouom/neriplayer/ui/viewmodel/tab/NeteaseHomeRecommendations.kt
++++ b/app/src/main/java/moe/ouom/neriplayer/ui/viewmodel/tab/NeteaseHomeRecommendations.kt
+@@ -120,7 +120,9 @@ internal fun parseNeteaseHomeSongs(raw: String, limit: Int = Int.MAX_VALUE): Lis
+     return buildList(songs.length()) {
+         for (index in 0 until songs.length()) {
+             val container = songs.optJSONObject(index) ?: continue
+-            val song = container.optJSONObject("song") ?: container
++            val song = container.optJSONObject("songInfo")
++                ?: container.optJSONObject("song")
++                ?: container
+             parseNeteaseHomeSong(song)?.let(::add)
+             if (size >= limit) break
+         }
+diff --git a/app/src/main/res/values-en/strings_roaming.xml b/app/src/main/res/values-en/strings_roaming.xml
+new file mode 100644
+index 0000000000..69e22ab83d
+--- /dev/null
++++ b/app/src/main/res/values-en/strings_roaming.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- Roaming -->
++    <string name="roaming_title">Roaming</string>
++    <string name="roaming_mode_section">Modes</string>
++    <string name="roaming_scene_section">Scenes</string>
++    <string name="roaming_hint">Keep listening along your taste, refilled automatically</string>
++    <string name="roaming_start">Start roaming</string>
++    <string name="roaming_stop">Stop roaming</string>
++    <string name="roaming_running">Roaming</string>
++    <string name="roaming_idle">Pick a mode to start</string>
++    <string name="roaming_login_required">Not signed in to NetEase, picks will be more random</string>
++    <string name="roaming_fallback_catalog">Online catalog unavailable, using built-in modes</string>
++    <string name="roaming_error">Failed to load roaming tracks, try again later</string>
++    <string name="roaming_entry">Roaming</string>
++    <string name="roaming_blocked_offline">Roaming needs a network connection</string>
++    <string name="roaming_blocked_listen_together">The room host controls playback in Listen Together. Leave the room to roam</string>
++    <string name="roaming_dislike">Not interested</string>
++    <string name="roaming_scene_night_emo">Heartbreak</string>
++    <string name="roaming_scene_exercise">Workout</string>
++    <string name="roaming_scene_sleep">Sleep</string>
++    <string name="roaming_scene_relax">Relax</string>
++    <string name="roaming_scene_focus">Focus</string>
++    <string name="roaming_scene_commute">Commute</string>
++</resources>
+diff --git a/app/src/main/res/values-zh/strings_roaming.xml b/app/src/main/res/values-zh/strings_roaming.xml
+new file mode 100644
+index 0000000000..c5a68b35ca
+--- /dev/null
++++ b/app/src/main/res/values-zh/strings_roaming.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- 漫游 -->
++    <string name="roaming_title">漫游</string>
++    <string name="roaming_mode_section">模式</string>
++    <string name="roaming_scene_section">场景</string>
++    <string name="roaming_hint">沿着你的口味一路听下去，播完自动续上</string>
++    <string name="roaming_start">开始漫游</string>
++    <string name="roaming_stop">结束漫游</string>
++    <string name="roaming_running">正在漫游</string>
++    <string name="roaming_idle">选择一个档位后开始</string>
++    <string name="roaming_login_required">未登录网易云，推荐会偏随机</string>
++    <string name="roaming_fallback_catalog">在线目录不可用，已使用内置档位</string>
++    <string name="roaming_error">漫游取歌失败，请稍后重试</string>
++    <string name="roaming_entry">漫游</string>
++    <string name="roaming_blocked_offline">当前处于离线模式，联网后才能漫游</string>
++    <string name="roaming_blocked_listen_together">一起听房间里由房主控制播放，退出房间后再漫游</string>
++    <string name="roaming_dislike">不喜欢这首</string>
++    <string name="roaming_scene_night_emo">伤感</string>
++    <string name="roaming_scene_exercise">运动</string>
++    <string name="roaming_scene_sleep">助眠</string>
++    <string name="roaming_scene_relax">放松</string>
++    <string name="roaming_scene_focus">专注</string>
++    <string name="roaming_scene_commute">出行</string>
++</resources>
+diff --git a/app/src/main/res/values/strings_roaming.xml b/app/src/main/res/values/strings_roaming.xml
+new file mode 100644
+index 0000000000..c5a68b35ca
+--- /dev/null
++++ b/app/src/main/res/values/strings_roaming.xml
+@@ -0,0 +1,25 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <!-- 漫游 -->
++    <string name="roaming_title">漫游</string>
++    <string name="roaming_mode_section">模式</string>
++    <string name="roaming_scene_section">场景</string>
++    <string name="roaming_hint">沿着你的口味一路听下去，播完自动续上</string>
++    <string name="roaming_start">开始漫游</string>
++    <string name="roaming_stop">结束漫游</string>
++    <string name="roaming_running">正在漫游</string>
++    <string name="roaming_idle">选择一个档位后开始</string>
++    <string name="roaming_login_required">未登录网易云，推荐会偏随机</string>
++    <string name="roaming_fallback_catalog">在线目录不可用，已使用内置档位</string>
++    <string name="roaming_error">漫游取歌失败，请稍后重试</string>
++    <string name="roaming_entry">漫游</string>
++    <string name="roaming_blocked_offline">当前处于离线模式，联网后才能漫游</string>
++    <string name="roaming_blocked_listen_together">一起听房间里由房主控制播放，退出房间后再漫游</string>
++    <string name="roaming_dislike">不喜欢这首</string>
++    <string name="roaming_scene_night_emo">伤感</string>
++    <string name="roaming_scene_exercise">运动</string>
++    <string name="roaming_scene_sleep">助眠</string>
++    <string name="roaming_scene_relax">放松</string>
++    <string name="roaming_scene_focus">专注</string>
++    <string name="roaming_scene_commute">出行</string>
++</resources>
+diff --git a/config/quality/domain-dependencies.json b/config/quality/domain-dependencies.json
+index 37d8ee7862..51add0e50d 100644
+--- a/config/quality/domain-dependencies.json
++++ b/config/quality/domain-dependencies.json
+@@ -1143,6 +1143,7 @@
+       "kotlin.jvm.internal.Ref$BooleanRef",
+       "kotlin.jvm.internal.Ref$ObjectRef",
+       "kotlin.jvm.internal.StringCompanionObject",
++      "kotlin.ranges.RangesKt",
+       "kotlin.sequences.Sequence",
+       "kotlin.sequences.SequencesKt",
+       "kotlin.text.CharsKt",
+@@ -1165,18 +1166,18 @@
+       "kotlinx.coroutines.MainCoroutineDispatcher",
+       "kotlinx.coroutines.NonCancellable",
+       "kotlinx.coroutines.TimeoutKt",
+-      "moe.ouom.neriplayer.network.http.NonReplayableRequestBodyKt",
++      "moe.ouom.neriplayer.common.io.IOExtKt",
++      "moe.ouom.neriplayer.common.json.JsonUtil",
+       "moe.ouom.neriplayer.common.logging.NPLogger",
+       "moe.ouom.neriplayer.data.model.netease.auth.NeteaseQrHttpResult",
+       "moe.ouom.neriplayer.data.model.netease.auth.NeteaseQrLoginCheckResult",
+       "moe.ouom.neriplayer.data.model.netease.auth.NeteaseQrLoginSession",
+       "moe.ouom.neriplayer.data.model.netease.auth.NeteaseYdDeviceSnapshot",
+       "moe.ouom.neriplayer.data.model.netease.crypto.CryptoMode",
+-      "moe.ouom.neriplayer.common.io.IOExtKt",
+-      "moe.ouom.neriplayer.common.json.JsonUtil",
+-      "moe.ouom.neriplayer.network.proxy.DynamicProxySelector",
+       "moe.ouom.neriplayer.network.http.NetworkExceptionsKt",
++      "moe.ouom.neriplayer.network.http.NonReplayableRequestBodyKt",
+       "moe.ouom.neriplayer.network.http.OkHttpCallAwaitKt",
++      "moe.ouom.neriplayer.network.proxy.DynamicProxySelector",
+       "okhttp3.Call",
+       "okhttp3.ConnectionPool",
+       "okhttp3.Cookie",
+@@ -2236,6 +2237,10 @@
+       "androidx.security.crypto.MasterKey$Builder",
+       "androidx.security.crypto.MasterKey$KeyScheme",
+       "com.google.gson.Gson",
++      "com.google.gson.JsonArray",
++      "com.google.gson.JsonElement",
++      "com.google.gson.JsonObject",
++      "com.google.gson.JsonParser",
+       "java.io.File",
+       "java.io.FileFilter",
+       "java.io.IOException",
+@@ -2269,6 +2274,7 @@
+       "java.util.ArrayList",
+       "java.util.Arrays",
+       "java.util.Collection",
++      "java.util.HashSet",
+       "java.util.Iterator",
+       "java.util.LinkedHashMap",
+       "java.util.LinkedHashSet",
+@@ -2277,11 +2283,13 @@
+       "java.util.Map",
+       "java.util.Map$Entry",
+       "java.util.Set",
++      "java.util.concurrent.CancellationException",
+       "kotlin.Metadata",
+       "kotlin.Result",
+       "kotlin.Result$Companion",
+       "kotlin.ResultKt",
+       "kotlin.Unit",
++      "kotlin.collections.ArrayDeque",
+       "kotlin.collections.ArraysKt",
+       "kotlin.collections.CollectionsKt",
+       "kotlin.collections.MapsKt",
+@@ -2291,8 +2299,8 @@
+       "kotlin.coroutines.intrinsics.IntrinsicsKt",
+       "kotlin.coroutines.jvm.internal.Boxing",
+       "kotlin.coroutines.jvm.internal.ContinuationImpl",
+-      "kotlin.coroutines.jvm.internal.SpillingKt",
+       "kotlin.coroutines.jvm.internal.DebugMetadata",
++      "kotlin.coroutines.jvm.internal.SpillingKt",
+       "kotlin.coroutines.jvm.internal.SuspendFunction",
+       "kotlin.coroutines.jvm.internal.SuspendLambda",
+       "kotlin.enums.EnumEntries",
+@@ -2325,9 +2333,7 @@
+       "kotlinx.coroutines.flow.MutableStateFlow",
+       "kotlinx.coroutines.flow.StateFlow",
+       "kotlinx.coroutines.flow.StateFlowKt",
+-      "moe.ouom.neriplayer.platform.netease.api.client.NeteaseClient",
+       "moe.ouom.neriplayer.common.logging.NPLogger",
+-      "moe.ouom.neriplayer.platform.netease.auth.*",
+       "moe.ouom.neriplayer.data.local.database.NeriUserDataDatabase",
+       "moe.ouom.neriplayer.data.local.database.NeriUserDataDatabase$Companion",
+       "moe.ouom.neriplayer.data.local.database.store.PlatformPlaylistCacheArtistRecord",
+@@ -2338,6 +2344,16 @@
+       "moe.ouom.neriplayer.data.model.SongItem",
+       "moe.ouom.neriplayer.data.model.auth.SavedCookieAuthHealth",
+       "moe.ouom.neriplayer.data.model.auth.SavedCookieAuthState",
++      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaArtistInfo",
++      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaAward",
++      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaBasicInfo",
++      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaCreditRole",
++      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaCredits",
++      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaMusicInfo",
++      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaRelatedPlaylist",
++      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaSimilarSong",
++      "moe.ouom.neriplayer.data.model.encyclopedia.SongEncyclopedia",
++      "moe.ouom.neriplayer.data.model.encyclopedia.SongEncyclopediaKt",
+       "moe.ouom.neriplayer.data.model.music.MusicPlatform",
+       "moe.ouom.neriplayer.data.model.netease.auth.NeteaseAuthBundle",
+       "moe.ouom.neriplayer.data.model.netease.auth.NeteaseAuthBundle$Companion",
+@@ -2347,21 +2363,15 @@
+       "moe.ouom.neriplayer.data.model.netease.cache.CachedNeteasePlaylistDetail",
+       "moe.ouom.neriplayer.data.model.netease.cache.CachedNeteasePlaylistHeader",
+       "moe.ouom.neriplayer.data.model.netease.cache.CachedNeteasePlaylistTrack",
++      "moe.ouom.neriplayer.data.model.netease.cloud.NeteaseCloudPage",
+       "moe.ouom.neriplayer.data.model.netease.playlist.NeteaseLikeSyncPlan",
+       "moe.ouom.neriplayer.data.model.netease.playlist.NeteaseLikeSyncResult",
+       "moe.ouom.neriplayer.data.model.netease.playlist.NeteaseRemotePlaylist",
+-      "moe.ouom.neriplayer.data.model.netease.cloud.NeteaseCloudPage",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaAward",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaArtistInfo",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaBasicInfo",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaCreditRole",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaCredits",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaMusicInfo",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaRelatedPlaylist",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.EncyclopediaSimilarSong",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.SongEncyclopedia",
+-      "moe.ouom.neriplayer.data.model.encyclopedia.SongEncyclopediaKt",
+-      "java.util.concurrent.CancellationException",
++      "moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingCatalog",
++      "moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingCatalog$Companion",
++      "moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingChoice",
++      "moe.ouom.neriplayer.platform.netease.api.client.NeteaseClient",
++      "moe.ouom.neriplayer.platform.netease.auth.*",
+       "moe.ouom.neriplayer.ui.viewmodel.tab.PlaylistSummary",
+       "org.json.JSONArray",
+       "org.json.JSONObject"
+diff --git a/modules/model/src/main/java/moe/ouom/neriplayer/data/model/netease/roaming/NeteaseRoamingModels.kt b/modules/model/src/main/java/moe/ouom/neriplayer/data/model/netease/roaming/NeteaseRoamingModels.kt
+new file mode 100644
+index 0000000000..9688b6a236
+--- /dev/null
++++ b/modules/model/src/main/java/moe/ouom/neriplayer/data/model/netease/roaming/NeteaseRoamingModels.kt
+@@ -0,0 +1,99 @@
++package moe.ouom.neriplayer.data.model.netease.roaming
++
++/*
++ * NeriPlayer - A unified Android player for streaming music and videos from multiple online platforms.
++ * Copyright (C) 2025-2025 NeriPlayer developers
++ * https://github.com/cwuom/NeriPlayer
++ *
++ * This software is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This software is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this software.
++ * If not, see <https://www.gnu.org/licenses/>.
++ *
++ * File: moe.ouom.neriplayer.data.model.netease.roaming/NeteaseRoamingModels
++ * Created: 2025/11/20
++ */
++
++/** 场景类漫游统一以 mode=SCENE_RCMD 请求，场景码放在 subMode。 */
++const val NETEASE_ROAMING_SCENE_MODE: String = "SCENE_RCMD"
++
++const val NETEASE_ROAMING_MODE_DEFAULT: String = "DEFAULT"
++const val NETEASE_ROAMING_MODE_FAMILIAR: String = "FAMILIAR"
++const val NETEASE_ROAMING_MODE_EXPLORE: String = "EXPLORE"
++const val NETEASE_ROAMING_MODE_PUZZLE: String = "PUZZLE_MODE_RCMD"
++
++/**
++ * 一个漫游入口：既可能是模式，也可能是场景。
++ *
++ * [code] 是服务端下发的原始值，模式直接当 mode 用；场景则固定走
++ * [NETEASE_ROAMING_SCENE_MODE] 并把 [code] 塞进 subMode。
++ */
++data class NeteaseRoamingChoice(
++    val code: String,
++    val title: String,
++    val subtitle: String = "",
++    val scene: Boolean = false,
++    val cascade: String = "",
++    val icon: String = ""
++) {
++    /** 模式与场景可能撞码，UI 选中态用它去重。 */
++    val key: String get() = if (scene) "scene:$code" else code
++
++    val wireMode: String get() = if (scene) NETEASE_ROAMING_SCENE_MODE else code
++
++    val wireSubMode: String get() = if (scene) code else ""
++}
++
++/**
++ * 漫游入口目录。
++ *
++ * [fallback] 为 true 表示服务端目录接口不可用，当前用的是内置兜底枚举：
++ * 网易的运营位接口随时会改结构，兜底不是可选项。
++ */
++data class NeteaseRoamingCatalog(
++    val modes: List<NeteaseRoamingChoice>,
++    val scenes: List<NeteaseRoamingChoice>,
++    val fallback: Boolean = false
++) {
++    val choices: List<NeteaseRoamingChoice> get() = modes + scenes
++
++    fun find(key: String?): NeteaseRoamingChoice? =
++        key?.let { target -> choices.firstOrNull { it.key == target } }
++
++    fun defaultChoice(): NeteaseRoamingChoice? =
++        find(NETEASE_ROAMING_MODE_DEFAULT) ?: modes.firstOrNull() ?: choices.firstOrNull()
++
++    companion object {
++        private val FALLBACK_MODES = listOf(
++            NeteaseRoamingChoice(NETEASE_ROAMING_MODE_DEFAULT, "默认模式"),
++            NeteaseRoamingChoice(NETEASE_ROAMING_MODE_FAMILIAR, "熟悉模式"),
++            NeteaseRoamingChoice(NETEASE_ROAMING_MODE_EXPLORE, "探索模式"),
++            NeteaseRoamingChoice(NETEASE_ROAMING_MODE_PUZZLE, "拼图模式")
++        )
++
++        private val FALLBACK_SCENES = listOf(
++            "NIGHT_EMO",
++            "EXERCISE",
++            "SLEEP_HELP",
++            "RELAX",
++            "FOCUS",
++            "COMMUTE"
++        ).map { code -> NeteaseRoamingChoice(code, "", scene = true) }
++
++        fun fallback(): NeteaseRoamingCatalog =
++            NeteaseRoamingCatalog(
++                modes = FALLBACK_MODES,
++                scenes = FALLBACK_SCENES,
++                fallback = true
++            )
++    }
++}
+diff --git a/modules/model/src/test/java/moe/ouom/neriplayer/data/model/netease/roaming/NeteaseRoamingModelsTest.kt b/modules/model/src/test/java/moe/ouom/neriplayer/data/model/netease/roaming/NeteaseRoamingModelsTest.kt
+new file mode 100644
+index 0000000000..50ad14e479
+--- /dev/null
++++ b/modules/model/src/test/java/moe/ouom/neriplayer/data/model/netease/roaming/NeteaseRoamingModelsTest.kt
+@@ -0,0 +1,56 @@
++package moe.ouom.neriplayer.data.model.netease.roaming
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class NeteaseRoamingModelsTest {
++
++    @Test
++    fun `fallback catalog always yields a selectable default`() {
++        val catalog = NeteaseRoamingCatalog.fallback()
++
++        assertTrue(catalog.fallback)
++        assertTrue(catalog.modes.isNotEmpty())
++        assertTrue(catalog.scenes.isNotEmpty())
++        assertEquals(NETEASE_ROAMING_MODE_DEFAULT, catalog.defaultChoice()?.code)
++    }
++
++    @Test
++    fun `scenes translate into SCENE_RCMD plus subMode`() {
++        val scene = NeteaseRoamingCatalog.fallback().find("scene:FOCUS")
++
++        requireNotNull(scene)
++        assertTrue(scene.scene)
++        assertEquals(NETEASE_ROAMING_SCENE_MODE, scene.wireMode)
++        assertEquals("FOCUS", scene.wireSubMode)
++    }
++
++    @Test
++    fun `plain modes keep their own code and no subMode`() {
++        val familiar = NeteaseRoamingCatalog.fallback().find(NETEASE_ROAMING_MODE_FAMILIAR)
++
++        requireNotNull(familiar)
++        assertEquals(NETEASE_ROAMING_MODE_FAMILIAR, familiar.wireMode)
++        assertEquals("", familiar.wireSubMode)
++    }
++
++    @Test
++    fun `unknown or empty keys resolve to null`() {
++        val catalog = NeteaseRoamingCatalog.fallback()
++
++        assertNull(catalog.find(null))
++        assertNull(catalog.find("does-not-exist"))
++    }
++
++    @Test
++    fun `default choice falls back to the first mode when DEFAULT is absent`() {
++        val custom = NeteaseRoamingCatalog(
++            modes = listOf(NeteaseRoamingChoice("EXPLORE", "探索")),
++            scenes = emptyList()
++        )
++
++        assertEquals("EXPLORE", custom.defaultChoice()?.code)
++    }
++}
+diff --git a/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/api/client/NeteaseClient.kt b/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/api/client/NeteaseClient.kt
+index 86f5adb680..98a1998f06 100644
+--- a/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/api/client/NeteaseClient.kt
++++ b/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/api/client/NeteaseClient.kt
+@@ -378,6 +378,14 @@ internal class NeteaseRequestSessionStore {
+     }
+ }
+ 
++private const val NETEASE_ROAMING_CATALOG_URL: String =
++    "https://music.163.com/api/link/position/show/resource"
++private const val NETEASE_ROAMING_SONGS_URL: String = "https://music.163.com/api/v1/radio/get"
++private const val NETEASE_ROAMING_EXCLUSION_LIMIT: Int = 100
++private const val NETEASE_ROAMING_CATALOG_POSITION: String = "FMTopModeDialog"
++private const val NETEASE_ROAMING_CATALOG_EXT_JSON: String =
++    """{"clientLibraAbTest":{},"isHomePageNewFramework":true,"userSetFMMode":false,"enableAutoPlay":false}"""
++
+ class NeteaseClient(
+     private val commentCheckToken: suspend () -> String
+ ) {
+@@ -752,6 +760,67 @@ class NeteaseClient(
+         return callWeApi("/v1/radio/get", emptyMap(), usePersistedCookies = true)
+     }
+ 
++    /**
++     * 漫游入口目录（模式 + 场景）。
++     *
++     * 走运营位接口，未登录也能拿到默认目录；服务端结构变化时由解析层兜底。
++     */
++    @Throws(IOException::class)
++    fun getRoamingCatalog(): String {
++        val params = linkedMapOf<String, Any>(
++            "positionCode" to NETEASE_ROAMING_CATALOG_POSITION,
++            "extJson" to NETEASE_ROAMING_CATALOG_EXT_JSON
++        )
++        return request(
++            url = NETEASE_ROAMING_CATALOG_URL,
++            params = params,
++            mode = CryptoMode.EAPI,
++            method = "POST",
++            usePersistedCookies = true
++        )
++    }
++
++    /**
++     * 取一批漫游歌曲。
++     *
++     * 与 [getPersonalFmSongs] 是同一个后端能力：私人 FM 是它的无参默认档，
++     * 漫游则用 `mode` / `subMode` 指定档位与场景。一次只取 3 首是官方客户端的口径。
++     *
++     * @param mode 模式码，如 `DEFAULT` / `FAMILIAR` / `EXPLORE` / `SCENE_RCMD`
++     * @param subMode 场景码，仅 `SCENE_RCMD` 需要
++     * @param excludedSongIds 最近播放过的歌，服务端会尽量避开（上限 100）
++     * @param cascade 曲风/拼图级联参数，取自目录里的 `fmCascadeModeStr`
++     */
++    @Throws(IOException::class)
++    fun getRoamingSongs(
++        mode: String,
++        subMode: String = "",
++        excludedSongIds: List<Long> = emptyList(),
++        cascade: String = "",
++        limit: Int = 3,
++        usePersistedCookies: Boolean = true
++    ): String {
++        val params = linkedMapOf<String, Any>(
++            "mode" to mode,
++            "subMode" to subMode,
++            "limit" to limit.coerceIn(1, 50).toString(),
++            "unplaySongIds" to excludedSongIds
++                .takeLast(NETEASE_ROAMING_EXCLUSION_LIMIT)
++                .joinToString(","),
++            "entranceType" to "",
++            "fmCascadeModeStr" to cascade,
++            "openAidj" to "false",
++            "aidjReqTimes" to "0"
++        )
++        return request(
++            url = NETEASE_ROAMING_SONGS_URL,
++            params = params,
++            mode = CryptoMode.EAPI,
++            method = "POST",
++            usePersistedCookies = usePersistedCookies
++        )
++    }
++
+     @Throws(IOException::class)
+     fun getPersonalizedNewSongs(
+         limit: Int = 30,
+diff --git a/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingCatalogParser.kt b/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingCatalogParser.kt
+new file mode 100644
+index 0000000000..dd994e0dae
+--- /dev/null
++++ b/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingCatalogParser.kt
+@@ -0,0 +1,141 @@
++package moe.ouom.neriplayer.platform.netease.roaming
++
++/*
++ * NeriPlayer - A unified Android player for streaming music and videos from multiple online platforms.
++ * Copyright (C) 2025-2025 NeriPlayer developers
++ * https://github.com/cwuom/NeriPlayer
++ *
++ * This software is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This software is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this software.
++ * If not, see <https://www.gnu.org/licenses/>.
++ *
++ * File: moe.ouom.neriplayer.platform.netease.roaming/NeteaseRoamingCatalogParser
++ * Created: 2025/11/20
++ */
++
++import com.google.gson.JsonArray
++import com.google.gson.JsonObject
++import com.google.gson.JsonParser
++import java.io.IOException
++import moe.ouom.neriplayer.data.model.netease.roaming.NETEASE_ROAMING_SCENE_MODE
++import moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingCatalog
++import moe.ouom.neriplayer.data.model.netease.roaming.NeteaseRoamingChoice
++
++/**
++ * 漫游入口目录所在的运营位编码。
++ *
++ * 请求常量留在 api.client 包内（分层门禁不允许 api.client 反向依赖本包），
++ * 这里只保留解析需要的口径说明。
++ */
++
++
++/**
++ * 目录接口的 extJson。
++ *
++ * 这几个字段是网易客户端拉这个运营位时固定带上的，缺字段时服务端可能返回空列表，
++ * 所以即便当前用不到 `userSetFMMode` 之类也要原样传。
++ */
++internal const val NETEASE_ROAMING_CATALOG_EXT_JSON: String =
++    """{"clientLibraAbTest":{},"isHomePageNewFramework":true,"userSetFMMode":false,"enableAutoPlay":false}"""
++
++private const val NETEASE_ROAMING_MAX_CODE_LENGTH = 100
++
++/**
++ * 解析漫游入口目录。
++ *
++ * 目录接口是运营位接口，结构随时可能变，因此这里对每一层都做空值兜底：
++ * 拿不到列表时退回 [NeteaseRoamingCatalog.fallback]，而不是抛错让入口消失。
++ */
++object NeteaseRoamingCatalogParser {
++
++    @Throws(IOException::class)
++    fun parse(raw: String): NeteaseRoamingCatalog {
++        val root = runCatching { JsonParser.parseString(raw)?.asJsonObject }
++            .getOrNull()
++            ?: return NeteaseRoamingCatalog.fallback()
++
++        val code = root.intOrNull("code")
++        if (code != null && code != 200) {
++            throw IOException("netease roaming catalog rejected: code=$code")
++        }
++
++        val data = root.obj("data")
++        val dsl = data?.obj("crossPlatformResource")?.obj("dslData")
++            ?: data?.obj("dslData")
++            ?: data
++            ?: root
++        val ext = dsl.obj("privateFmModeExt")
++
++        val modes = parseChoices(dsl.arr("recommendModeList"), scene = false, ext = ext)
++        val scenes = parseChoices(dsl.arr("currentSceneList"), scene = true, ext = ext)
++
++        if (modes.isEmpty() && scenes.isEmpty()) return NeteaseRoamingCatalog.fallback()
++
++        val fallback = NeteaseRoamingCatalog.fallback()
++        return NeteaseRoamingCatalog(
++            modes = modes.ifEmpty { fallback.modes },
++            scenes = scenes.ifEmpty { fallback.scenes },
++            fallback = modes.isEmpty() || scenes.isEmpty()
++        )
++    }
++
++    private fun parseChoices(
++        array: JsonArray?,
++        scene: Boolean,
++        ext: JsonObject?
++    ): List<NeteaseRoamingChoice> {
++        if (array == null) return emptyList()
++        return array.mapNotNull { element ->
++            val row = element as? JsonObject ?: return@mapNotNull null
++            val code = row.text("code")
++            val title = row.text("title")
++            if (code.isEmpty() || code.length > NETEASE_ROAMING_MAX_CODE_LENGTH) return@mapNotNull null
++            val cascade = row.text("fmCascadeModeStr").ifEmpty {
++                cascadeOf(ext = ext, mode = if (scene) NETEASE_ROAMING_SCENE_MODE else code, subMode = if (scene) code else "")
++            }
++            NeteaseRoamingChoice(
++                code = code,
++                title = title,
++                subtitle = row.text("subTitle"),
++                scene = scene,
++                cascade = cascade,
++                icon = row.text("icon")
++            )
++        }.distinctBy { it.key }
++    }
++
++    /**
++     * 曲风级联参数藏在 `privateFmModeExt.<mode>.<subMode>.fmCascadeModeStr`，
++     * 它是"拼图/场景"这类模式的附加筛选条件，取不到就留空。
++     */
++    private fun cascadeOf(ext: JsonObject?, mode: String, subMode: String): String =
++        ext?.obj(mode)?.obj(subMode)?.text("fmCascadeModeStr").orEmpty()
++}
++
++private fun JsonObject?.obj(key: String): JsonObject? =
++    this?.get(key)?.takeIf { it.isJsonObject }?.asJsonObject
++
++private fun JsonObject?.arr(key: String): JsonArray? =
++    this?.get(key)?.takeIf { it.isJsonArray }?.asJsonArray
++
++private fun JsonObject?.text(key: String): String =
++    this?.get(key)
++        ?.takeIf { it.isJsonPrimitive }
++        ?.asString
++        ?.trim()
++        .orEmpty()
++
++private fun JsonObject?.intOrNull(key: String): Int? {
++    val primitive = this?.get(key)?.takeIf { it.isJsonPrimitive } ?: return null
++    return runCatching { primitive.asInt }.getOrNull()
++}
+diff --git a/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingPlanner.kt b/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingPlanner.kt
+new file mode 100644
+index 0000000000..748bf23728
+--- /dev/null
++++ b/modules/platform/src/main/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingPlanner.kt
+@@ -0,0 +1,151 @@
++package moe.ouom.neriplayer.platform.netease.roaming
++
++/*
++ * NeriPlayer - A unified Android player for streaming music and videos from multiple online platforms.
++ * Copyright (C) 2025-2025 NeriPlayer developers
++ * https://github.com/cwuom/NeriPlayer
++ *
++ * This software is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This software is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See the GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this software.
++ * If not, see <https://www.gnu.org/licenses/>.
++ *
++ * File: moe.ouom.neriplayer.platform.netease.roaming/NeteaseRoamingPlanner
++ * Created: 2025/11/20
++ */
++
++/**
++ * 漫游接口的期望批量。
++ *
++ * 登录态官方客户端一次给 3 首；匿名态实测只会给 1 首，且 `limit` 传多少都一样，
++ * 所以调用方必须按"返回不足就继续要"来写，不能假设这一批一定满。
++ */
++const val NETEASE_ROAMING_BATCH_SIZE: Int = 3
++
++/** 传给 `unplaySongIds` 的最近播放窗口，官方客户端也是 100 封顶。 */
++const val NETEASE_ROAMING_EXCLUSION_WINDOW: Int = 100
++
++/** 队列里少于等于这个数量就补货。 */
++const val NETEASE_ROAMING_PREFETCH_THRESHOLD: Int = 2
++
++/**
++ * 漫游补给器。
++ *
++ * 漫游和普通歌单最本质的差别是**一批只有 3 首**，所以必须在播放器快断粮时提前续上，
++ * 否则每 3 首就会卡一次。这个类只管两件事：
++ *
++ * 1. 记住最近播过的歌（滚动的 100 首窗口），作为下一次请求的 `unplaySongIds`；
++ * 2. 收下服务端批次时去重，避免"拉回来又塞回最近播放"，导致在原地几首歌里打转。
++ *
++ * 它不碰网络、不碰播放器，纯内存状态机，方便单测。
++ */
++class NeteaseRoamingPlanner(
++    private val exclusionWindow: Int = NETEASE_ROAMING_EXCLUSION_WINDOW
++) {
++
++    init {
++        require(exclusionWindow > 0) { "exclusionWindow must be positive" }
++    }
++
++    private val recent = ArrayDeque<Long>()
++    private val pending = ArrayDeque<Long>()
++
++    /** 用户主动「不喜欢」的歌，永不参与漫游，且不占用最近播放窗口。 */
++    private val blocked = LinkedHashSet<Long>()
++
++    val pendingCount: Int get() = pending.size
++
++    /** 下一次请求要排除的歌曲 ID，按播放先后排序（最老的在前）。 */
++    fun excludedSongIds(): List<Long> = recent.toList()
++
++    /**
++     * 一首歌真正开始播放时调用。
++     *
++     * 重复出现的歌会被挪到窗口末尾而不是重复计入，这样 `unplaySongIds` 始终是
++     * "最近 100 首不重复歌曲"。
++     */
++    fun onSongStarted(songId: Long) {
++        if (songId <= 0L) return
++        recent.remove(songId)
++        recent.addLast(songId)
++        while (recent.size > exclusionWindow) {
++            recent.removeFirst()
++        }
++        pending.remove(songId)
++    }
++
++    /**
++     * 是否需要补货。
++     *
++     * [unplayedCount] 是播放队列里还没播的数量；缓冲里已有的也算库存，避免重复请求。
++     */
++    fun shouldPrefetch(
++        unplayedCount: Int,
++        threshold: Int = NETEASE_ROAMING_PREFETCH_THRESHOLD
++    ): Boolean = pending.size + unplayedCount.coerceAtLeast(0) <= threshold
++
++    /**
++     * 收下一批结果，返回其中真正可用的 ID。
++     *
++     * 服务端可能返回刚播过的歌（尤其在快速切歌时），这里直接剔掉；
++     * 同一批内部的重复也一并去掉。
++     */
++    fun isBlocked(songId: Long): Boolean = blocked.contains(songId)
++
++    /** 屏蔽一首歌；已在缓冲里的立即剔除，避免它下一首又被推上来。 */
++    fun blockSong(songId: Long) {
++        if (songId <= 0L) return
++        blocked.add(songId)
++        pending.remove(songId)
++        recent.remove(songId)
++    }
++
++    fun restoreBlocked(songIds: Collection<Long>) {
++        songIds.forEach { id -> if (id > 0L) blocked.add(id) }
++    }
++
++    fun blockedSongIds(): List<Long> = blocked.toList()
++
++    fun acceptBatch(songIds: List<Long>): List<Long> {
++        if (songIds.isEmpty()) return emptyList()
++        val accepted = ArrayList<Long>(songIds.size)
++        for (songId in songIds) {
++            if (songId <= 0L) continue
++            if (blocked.contains(songId)) continue
++            if (recent.contains(songId)) continue
++            if (pending.contains(songId)) continue
++            if (accepted.contains(songId)) continue
++            pending.addLast(songId)
++            accepted.add(songId)
++        }
++        return accepted
++    }
++
++    /** 取走缓冲里全部待入队的 ID。 */
++    fun drainPending(): List<Long> {
++        if (pending.isEmpty()) return emptyList()
++        val drained = pending.toList()
++        pending.clear()
++        return drained
++    }
++
++    /** 丢弃缓冲但保留最近播放窗口（例如切换模式后重新取歌）。 */
++    fun clearPending() {
++        pending.clear()
++    }
++
++    /** 退出漫游时整体复位。 */
++    fun reset() {
++        recent.clear()
++        pending.clear()
++    }
++}
+diff --git a/modules/platform/src/test/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingCatalogParserTest.kt b/modules/platform/src/test/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingCatalogParserTest.kt
+new file mode 100644
+index 0000000000..1073665c8e
+--- /dev/null
++++ b/modules/platform/src/test/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingCatalogParserTest.kt
+@@ -0,0 +1,114 @@
++package moe.ouom.neriplayer.platform.netease.roaming
++
++import java.io.IOException
++import moe.ouom.neriplayer.data.model.netease.roaming.NETEASE_ROAMING_MODE_DEFAULT
++import moe.ouom.neriplayer.data.model.netease.roaming.NETEASE_ROAMING_SCENE_MODE
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class NeteaseRoamingCatalogParserTest {
++
++    private val payload = """
++        {
++          "code": 200,
++          "data": {
++            "crossPlatformResource": {
++              "dslData": {
++                "recommendModeList": [
++                  {"code": "DEFAULT", "title": "默认模式", "subTitle": "沿着目前喜好继续聆听"},
++                  {"code": "FAMILIAR", "title": "熟悉模式"},
++                  {"code": "EXPLORE", "title": "探索模式"},
++                  {"code": "PUZZLE_MODE_RCMD", "title": "拼图模式"}
++                ],
++                "currentSceneList": [
++                  {"code": "NIGHT_EMO", "title": "伤感"},
++                  {"code": "FOCUS", "title": "专注"}
++                ],
++                "privateFmModeExt": {
++                  "PUZZLE_MODE_RCMD": {"": {"fmCascadeModeStr": "PUZZLE_CASCADE"}},
++                  "SCENE_RCMD": {"FOCUS": {"fmCascadeModeStr": "FOCUS_CASCADE"}}
++                }
++              }
++            }
++          }
++        }
++    """.trimIndent()
++
++    @Test
++    fun `parses modes and scenes from the position payload`() {
++        val catalog = NeteaseRoamingCatalogParser.parse(payload)
++
++        assertFalse(catalog.fallback)
++        assertEquals(4, catalog.modes.size)
++        assertEquals(2, catalog.scenes.size)
++        assertEquals(6, catalog.choices.size)
++        assertEquals("默认模式", catalog.find(NETEASE_ROAMING_MODE_DEFAULT)?.title)
++        assertEquals("沿着目前喜好继续聆听", catalog.find(NETEASE_ROAMING_MODE_DEFAULT)?.subtitle)
++        assertEquals(NETEASE_ROAMING_MODE_DEFAULT, catalog.defaultChoice()?.code)
++    }
++
++    @Test
++    fun `scenes always travel as SCENE_RCMD plus a subMode`() {
++        val focus = NeteaseRoamingCatalogParser.parse(payload).find("scene:FOCUS")
++
++        requireNotNull(focus)
++        assertTrue(focus.scene)
++        assertEquals(NETEASE_ROAMING_SCENE_MODE, focus.wireMode)
++        assertEquals("FOCUS", focus.wireSubMode)
++        assertEquals("专注", focus.title)
++    }
++
++    @Test
++    fun `modes carry an empty subMode and keep their own code as mode`() {
++        val explore = NeteaseRoamingCatalogParser.parse(payload).find("EXPLORE")
++
++        requireNotNull(explore)
++        assertFalse(explore.scene)
++        assertEquals("EXPLORE", explore.wireMode)
++        assertEquals("", explore.wireSubMode)
++    }
++
++    @Test
++    fun `cascade is read from privateFmModeExt for modes and scenes`() {
++        val catalog = NeteaseRoamingCatalogParser.parse(payload)
++
++        assertEquals("PUZZLE_CASCADE", catalog.find("PUZZLE_MODE_RCMD")?.cascade)
++        assertEquals("FOCUS_CASCADE", catalog.find("scene:FOCUS")?.cascade)
++    }
++
++    @Test
++    fun `missing lists fall back to the built-in catalog`() {
++        val catalog = NeteaseRoamingCatalogParser.parse("""{"code":200,"data":{}}""")
++
++        assertTrue(catalog.fallback)
++        assertTrue(catalog.modes.isNotEmpty())
++        assertTrue(catalog.scenes.isNotEmpty())
++        assertEquals(NETEASE_ROAMING_MODE_DEFAULT, catalog.defaultChoice()?.code)
++    }
++
++    @Test
++    fun `unparseable payload falls back instead of crashing`() {
++        assertTrue(NeteaseRoamingCatalogParser.parse("not json").fallback)
++        assertTrue(NeteaseRoamingCatalogParser.parse("").fallback)
++    }
++
++    @Test(expected = IOException::class)
++    fun `non 200 code surfaces as io error`() {
++        NeteaseRoamingCatalogParser.parse("""{"code":301,"message":"need login"}""")
++    }
++
++    @Test
++    fun `duplicate codes are collapsed`() {
++        val raw = """
++            {"code":200,"data":{"dslData":{"recommendModeList":[
++              {"code":"DEFAULT","title":"A"},{"code":"DEFAULT","title":"B"}]}}}
++        """.trimIndent()
++
++        val catalog = NeteaseRoamingCatalogParser.parse(raw)
++
++        assertEquals(1, catalog.modes.size)
++        assertEquals("A", catalog.modes.first().title)
++    }
++}
+diff --git a/modules/platform/src/test/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingPlannerTest.kt b/modules/platform/src/test/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingPlannerTest.kt
+new file mode 100644
+index 0000000000..5ca6d9342b
+--- /dev/null
++++ b/modules/platform/src/test/java/moe/ouom/neriplayer/platform/netease/roaming/NeteaseRoamingPlannerTest.kt
+@@ -0,0 +1,147 @@
++package moe.ouom.neriplayer.platform.netease.roaming
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class NeteaseRoamingPlannerTest {
++
++    @Test
++    fun `prefetch starts when the queue runs dry`() {
++        val planner = NeteaseRoamingPlanner()
++
++        assertTrue(planner.shouldPrefetch(unplayedCount = 0))
++        assertTrue(planner.shouldPrefetch(unplayedCount = 2))
++        assertFalse(planner.shouldPrefetch(unplayedCount = 3))
++    }
++
++    @Test
++    fun `pending songs count towards the buffer`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.acceptBatch(listOf(1L, 2L, 3L))
++
++        assertFalse(planner.shouldPrefetch(unplayedCount = 5))
++        assertFalse(planner.shouldPrefetch(unplayedCount = 0))
++    }
++
++    @Test
++    fun `exclusion window keeps only the most recent hundred songs`() {
++        val planner = NeteaseRoamingPlanner()
++
++        for (songId in 1L..101L) {
++            planner.onSongStarted(songId)
++        }
++
++        val excluded = planner.excludedSongIds()
++        assertEquals(NETEASE_ROAMING_EXCLUSION_WINDOW, excluded.size)
++        assertEquals(2L, excluded.first())
++        assertEquals(101L, excluded.last())
++    }
++
++    @Test
++    fun `replaying a song moves it to the end instead of duplicating it`() {
++        val planner = NeteaseRoamingPlanner()
++
++        planner.onSongStarted(7L)
++        planner.onSongStarted(9L)
++        planner.onSongStarted(7L)
++
++        assertEquals(listOf(9L, 7L), planner.excludedSongIds())
++    }
++
++    @Test
++    fun `batches are filtered against recent and pending songs`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.onSongStarted(1L)
++
++        val accepted = planner.acceptBatch(listOf(1L, 2L, 2L, 3L, -5L))
++
++        assertEquals(listOf(2L, 3L), accepted)
++        assertEquals(2, planner.pendingCount)
++    }
++
++    @Test
++    fun `a song already buffered is dropped once it starts playing`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.acceptBatch(listOf(4L, 5L))
++
++        planner.onSongStarted(4L)
++
++        assertEquals(1, planner.pendingCount)
++        assertEquals(listOf(5L), planner.drainPending())
++        assertEquals(listOf(4L), planner.excludedSongIds())
++    }
++
++    @Test
++    fun `draining empties the buffer but keeps the exclusion window`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.acceptBatch(listOf(8L, 9L))
++
++        assertEquals(listOf(8L, 9L), planner.drainPending())
++        assertEquals(0, planner.pendingCount)
++        assertTrue(planner.drainPending().isEmpty())
++
++        planner.onSongStarted(8L)
++        assertEquals(listOf(8L), planner.excludedSongIds())
++    }
++
++    @Test
++    fun `clearing pending keeps the exclusion window, reset drops everything`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.onSongStarted(3L)
++        planner.acceptBatch(listOf(6L))
++
++        planner.clearPending()
++
++        assertEquals(0, planner.pendingCount)
++        assertEquals(listOf(3L), planner.excludedSongIds())
++
++        planner.reset()
++
++        assertTrue(planner.excludedSongIds().isEmpty())
++        assertTrue(planner.shouldPrefetch(unplayedCount = 0))
++    }
++
++    @Test
++    fun `blocked songs never enter the buffer and leave it immediately`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.blockSong(5L)
++
++        assertTrue(planner.acceptBatch(listOf(5L, 6L)).contains(6L))
++        assertFalse(planner.acceptBatch(listOf(5L)).contains(5L))
++        assertTrue(planner.isBlocked(5L))
++        assertEquals(listOf(5L), planner.blockedSongIds())
++    }
++
++    @Test
++    fun `blocking a buffered song drops it from pending`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.acceptBatch(listOf(11L, 12L))
++
++        planner.blockSong(11L)
++
++        assertEquals(1, planner.pendingCount)
++        assertEquals(listOf(12L), planner.drainPending())
++    }
++
++    @Test
++    fun `blocked songs are restored without touching the recent window`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.onSongStarted(21L)
++        planner.restoreBlocked(listOf(22L, 23L))
++
++        assertEquals(listOf(21L), planner.excludedSongIds())
++        assertEquals(listOf(22L, 23L), planner.blockedSongIds())
++    }
++
++    @Test
++    fun `negative and zero ids are ignored`() {
++        val planner = NeteaseRoamingPlanner()
++        planner.onSongStarted(0L)
++        planner.onSongStarted(-1L)
++
++        assertTrue(planner.excludedSongIds().isEmpty())
++        assertTrue(planner.acceptBatch(listOf(0L, -1L)).isEmpty())
++    }
++}
+

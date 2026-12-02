@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { SongMoreButton } from '../components/SongMoreButton'
 import {
@@ -627,7 +628,7 @@ export struct SearchPage {
     // 兜底：若补封面请求尚未返回，先补齐再进播放页，避免默认无封面
     await this.enrichSearchCovers(this.searchRequestToken)
     await playerController.setQueue(this.songQueue, index, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private openItem(item: SearchDisplayItem): void {
@@ -677,7 +678,7 @@ export struct SearchPage {
       } catch (_error) {
       }
       await playerController.setQueue(queue, item.songIndex, true)
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
     } else if (item.kind === '专辑' && item.id) {
       const param: AlbumPageParam = { id: item.id, name: item.title, picUrl: item.image, artist: item.subtitle }
       this.pageStack.pushPathByName('AlbumDetailPage', param)

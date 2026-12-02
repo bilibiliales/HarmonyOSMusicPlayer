@@ -5,9 +5,12 @@ import { ApiClient } from './ApiClient'
 import { LyricResponse, mapApiSong, SongDetailResponse } from '../models/api'
 import { songItemType } from '../models/music'
 import { SystemLrc } from './SystemLrc'
+import { voiceLyricToYrc, VoiceLyricResponse } from './VoiceLyric'
 
 export class SongMetadataCache {
   private static pending: Map<string, Promise<LyricResponse>> = new Map()
+  private static voicePending: Map<string, Promise<LyricResponse>> = new Map()
+  private static voiceLoaded: Map<string, LyricResponse> = new Map()
   private static coverUrls: Map<string, string> = new Map()
 
   static lrc(response: LyricResponse): string {
@@ -24,6 +27,9 @@ export class SongMetadataCache {
   }
 
   static async lyrics(song: songItemType): Promise<LyricResponse> {
+    // 节目（声音）的歌词和歌曲不是一套接口：主轨通常 uncollected，
+    // 真正的歌词在 /voice/lyric 给出的 CDN JSON 里，所以优先走节目接口。
+    if (song.programId) { return SongMetadataCache.programLyrics(song.programId) }
     const catalog = /^\d+$/.test(song.id)
     if (song.localLrc || song.localYrc) {
       const local: LyricResponse = {
@@ -68,6 +74,94 @@ export class SongMetadataCache {
       } catch (_error) {}
     }
     return result
+  }
+
+  /**
+   * 节目（声音）歌词：/voice/lyric 只返回一个 CDN JSON 地址（没有歌词时为 data:null），
+   * 拉下来转成 YRC 文本，后面的解析、状态栏歌词、播控歌词全部复用现成链路。
+   */
+  static async programLyrics(programId: string): Promise<LyricResponse> {
+    if (!/^\d+$/.test(programId)) { return { code: 200, nolyric: true } }
+    const loaded = SongMetadataCache.voiceLoaded.get(programId)
+    if (loaded) { return loaded }
+    const existing = SongMetadataCache.voicePending.get(programId)
+    if (existing) { return await existing }
+    const job = SongMetadataCache.loadProgramLyrics(programId)
+    SongMetadataCache.voicePending.set(programId, job)
+    try {
+      return await job
+    } finally {
+      if (SongMetadataCache.voicePending.get(programId) === job) { SongMetadataCache.voicePending.delete(programId) }
+    }
+  }
+
+  private static voicePath(programId: string): string {
+    return AppSettings.context ? AppSettings.context.filesDir + '/voice_lyrics_' + programId + '.json' : ''
+  }
+
+  private static async loadProgramLyrics(programId: string): Promise<LyricResponse> {
+    const path = SongMetadataCache.voicePath(programId)
+    if (path) {
+      try {
+        const cached = JSON.parse(await fileIo.readText(path)) as LyricResponse
+        if (cached.code === 200 && !!(cached.lrc?.lyric || cached.yrc?.lyric)) {
+          SongMetadataCache.voiceLoaded.set(programId, cached)
+          return cached
+        }
+      } catch (_error) {}
+    }
+    const meta = await ApiClient.get<VoiceLyricResponse>('/voice/lyric', [{ key: 'id', value: programId }])
+    const url = meta.code === 200 && meta.data?.lyricUrl ? meta.data.lyricUrl : ''
+    if (!url) {
+      const empty: LyricResponse = { code: 200, nolyric: true }
+      SongMetadataCache.voiceLoaded.set(programId, empty)
+      return empty
+    }
+    const yrc = voiceLyricToYrc(await SongMetadataCache.voiceText(url))
+    if (!yrc) {
+      const empty: LyricResponse = { code: 200, nolyric: true }
+      SongMetadataCache.voiceLoaded.set(programId, empty)
+      return empty
+    }
+    const result: LyricResponse = { code: 200, yrc: { version: 1, lyric: yrc } }
+    SongMetadataCache.voiceLoaded.set(programId, result)
+    if (path) {
+      try {
+        const file = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC)
+        try { await fileIo.write(file.fd, JSON.stringify(result)) } finally { await fileIo.close(file) }
+      } catch (_error) {}
+    }
+    return result
+  }
+
+  /**
+   * 歌词 JSON 放在网易 CDN 上，不带浏览器 UA 会直接 403（curl 默认 UA 就会被拒）。
+   * http 失败时再试 https，两个都失败才算失败。
+   */
+  private static async voiceText(url: string): Promise<string> {
+    const userAgent = 'Mozilla/5.0 (Phone; OpenHarmony 5.0) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+      'Chrome/114.0.0.0 Safari/537.36 ArkWeb/4.1.6.1'
+    const candidates: string[] = [url]
+    if (url.startsWith('http://')) { candidates.push('https://' + url.slice(7)) }
+    let lastCode = 0
+    for (let index = 0; index < candidates.length; index++) {
+      const client = http.createHttp()
+      try {
+        const response = await client.request(candidates[index], {
+          method: http.RequestMethod.GET,
+          header: { 'User-Agent': userAgent, 'Accept': 'application/json,text/plain,*/*' },
+          expectDataType: http.HttpDataType.STRING,
+          connectTimeout: 5000,
+          readTimeout: 15000,
+          usingCache: false
+        })
+        lastCode = response.responseCode
+        const text = response.result as string
+        if (response.responseCode === 200 && text && text.length > 0) { return text }
+      } catch (_error) {
+      } finally { client.destroy() }
+    }
+    throw new Error(lastCode > 0 ? `节目歌词下载失败 (${lastCode})` : '节目歌词下载失败')
   }
 
   /**

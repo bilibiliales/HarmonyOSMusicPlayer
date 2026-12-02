@@ -44,12 +44,17 @@ export class DailyExtraService {
   /** 今日乐签的歌曲、寄语和本月签到权益。 */
   static async vipSign(): Promise<VipSignInfo> {
     const response = await ApiClient.get<VipSignResponse>('/vip/sign/detail', [
-      { key: 'timestamp', value: String(Date.now()) }
+      { key: 'timestamp', value: String(DailyExtraService.todayStart()) }
     ])
     if (response.code !== 200 || !response.data) {
       throw new Error(response.message || '今日乐签加载失败')
     }
     return DailyExtraService.signInfo(response.data)
+  }
+
+  /** 乐签按当地自然日查询；当前时刻会落到随机详情，必须使用当天 00:00。 */
+  static todayStart(now: Date = new Date()): number {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
   }
 
   static signInfo(raw: VipSignData): VipSignInfo {

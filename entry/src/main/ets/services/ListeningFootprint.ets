@@ -18,6 +18,13 @@ export interface ListeningPeriod {
   axisMinutes: number
 }
 
+/**
+ * 完整周报 / 月报的产出时间。`/listen/data/realtime/report` 只能拿到「收听时长分布」，
+ * 单曲、音乐人、曲风这些完整维度要等服务端每周日下午 3 点汇总后才会有，
+ * 所以页面和卡片都按这个口径提示用户。
+ */
+export const LISTEN_FULL_REPORT_HINT: string = '周日下午 3 点更新'
+
 export function listeningDateKey(date: Date): string {
   return `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, '0')}-${date.getDate().toString().padStart(2, '0')}`
 }
@@ -46,9 +53,6 @@ function parseDay(value: string | number, anchor?: Date): Date | undefined {
   return undefined
 }
 
-const WEEK_MS: number = 7 * 24 * 60 * 60 * 1000
-const DAY_MS: number = 24 * 60 * 60 * 1000
-
 /** 接口的 startTime / endTime 可能是毫秒、秒或日期串，统一成毫秒。 */
 export function listeningTimeValue(raw: number | string | undefined): number {
   if (raw === undefined) { return 0 }
@@ -68,13 +72,40 @@ export function listeningTimeValue(raw: number | string | undefined): number {
   return value < 100000000000 ? value * 1000 : value
 }
 
+/** 页面 / 卡片上的周期名。 */
+export function listeningPeriodLabel(period: string): string {
+  return period === 'month' ? '本月' : '本周'
+}
+
+const WEEK_MS: number = 7 * 24 * 60 * 60 * 1000
+const DAY_MS: number = 24 * 60 * 60 * 1000
+
 /**
- * 以「不带 endTime 请求返回的 endTime」为唯一基准递减（不要按本地今天推算，否则会和接口的
- * 周/月切分错位）。周：每期 -7 天；月：每期 -该月天数。offset = 0 返回 0，
- * 表示不传 endTime，即接口默认的本周 / 本月；因为永远是基准减正数，不会翻到未来。
+ * 当前周期的结束边界，口径与接口一致：周 = 本周周六 0 点，月 = 本月最后一天 0 点。
+ *
+ * 「本周 / 本月」本身走 realtime 接口拿（它返回的就是当前这一期），但翻到更早的周期时
+ * 要退回 `/listen/data/report?endTime=`，那个接口的 endTime 必须是周期边界，
+ * 所以这里给出当前边界的本地推算值作为翻页基准。
  */
-export function listeningPeriodEnd(period: string, baseEnd: number, offset: number): number {
-  if (offset === 0 || baseEnd <= 0) { return 0 }
+export function listeningCurrentPeriodEnd(period: string, now: Date = new Date()): number {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  if (period === 'week') {
+    // 接口按「周日 ~ 周六」切分，本周的周六就是这一期的结束日
+    return new Date(today.getFullYear(), today.getMonth(), today.getDate() + (6 - today.getDay())).getTime()
+  }
+  return new Date(today.getFullYear(), today.getMonth() + 1, 0).getTime()
+}
+
+/**
+ * 某个 offset 对应的周期结束边界。offset = 0 是「本周/本月」：优先用已知基准
+ * （接口返回过 startTime 就用它的口径），没有基准时按本地今天算当前边界。
+ * 更早的周期一律从基准递减（周 −7 天、月 −该月天数），不用本地日期自己推算，
+ * 否则会和接口的周/月切分错位；因为永远减正数，不会翻到未来。
+ */
+export function listeningPeriodEnd(period: string, baseEnd: number, offset: number,
+  now: Date = new Date()): number {
+  if (offset === 0) { return baseEnd > 0 ? baseEnd : listeningCurrentPeriodEnd(period, now) }
+  if (baseEnd <= 0) { return 0 }
   if (period === 'week') { return baseEnd + offset * WEEK_MS }
   let end = baseEnd
   const step = offset < 0 ? -1 : 1
@@ -91,9 +122,9 @@ export function listeningPeriodEnd(period: string, baseEnd: number, offset: numb
  * 该周期的第一天（本地日期），用于画日期网格。
  * 与 endTime 共用同一个基准，保证「顶部写的周期」与「下面格子的日期」永远对得上。
  */
-export function listeningPeriodStart(period: string, baseEnd: number, offset: number): Date | null {
-  if (baseEnd <= 0) { return null }
-  const end = offset === 0 ? baseEnd : listeningPeriodEnd(period, baseEnd, offset)
+export function listeningPeriodStart(period: string, baseEnd: number, offset: number,
+  now: Date = new Date()): Date | null {
+  const end = listeningPeriodEnd(period, baseEnd, offset, now)
   if (end <= 0) { return null }
   const d = new Date(end)
   if (period === 'week') {
@@ -102,17 +133,18 @@ export function listeningPeriodStart(period: string, baseEnd: number, offset: nu
   return new Date(d.getFullYear(), d.getMonth(), 1)
 }
 
-/** 无数据时导航条显示的周期名，同样从接口基准推导。 */
-export function listeningPeriodTitle(period: string, baseEnd: number, offset: number): string {
-  if (baseEnd <= 0) { return period === 'week' ? '本周' : '本月' }
-  const value = listeningPeriodEnd(period, baseEnd, offset)
-  const end = new Date(value > 0 ? value : baseEnd)
+/** 无数据时导航条显示的周期名，同样从周期边界推导（首屏没有数据也能写出周期日期）。 */
+export function listeningPeriodTitle(period: string, baseEnd: number, offset: number,
+  now: Date = new Date()): string {
+  const value = listeningPeriodEnd(period, baseEnd, offset, now)
+  if (value <= 0) { return period === 'week' ? '本周' : '本月' }
+  const end = new Date(value)
   if (period === 'month') { return `${end.getFullYear()}年${end.getMonth() + 1}月` }
   const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 6)
   return `${start.getFullYear()}.${start.getMonth() + 1}.${start.getDate()} — ${end.getMonth() + 1}.${end.getDate()}`
 }
 
-/** 卡片文案用：本周 / 上周 / N 周前。 */
+/** 导航条文案用：本周 / 上周 / N 周前，本月 / 上月 / N 个月前。 */
 export function listeningPeriodOffsetLabel(period: string, offset: number): string {
   if (period === 'week') {
     if (offset === 0) { return '本周' }
@@ -124,6 +156,12 @@ export function listeningPeriodOffsetLabel(period: string, offset: number): stri
   return `${-offset} 个月前`
 }
 
+/**
+ * 把 `/listen/data/realtime/report` 的 data 画成周柱状图 / 月日历。
+ *
+ * 接口给的 startTime 就是这一期的第一天（周日或 1 号），durationDetails 是逐日收听分钟数，
+ * playDuration 是这一期的总分钟数（缺了就用逐日累加），listenDays 只用来兜底。
+ */
 export function buildListeningPeriod(report: ListenReportData, monthly: boolean, now: Date = new Date(), periodStart?: Date): ListeningPeriod {
   const details = report.listenTimeDistributionBlock?.durationDetails || []
   let anchor = new Date(now.getFullYear(), now.getMonth(), now.getDate())
@@ -179,14 +217,16 @@ export function buildListeningPeriod(report: ListenReportData, monthly: boolean,
     }
     for (let index = 0; index < cells.length; index += 7) { rows.push(cells.slice(index, index + 7)) }
   }
-  const duration = report.listenTimeBlock?.playDuration ?? report.listenTimeDistributionBlock?.playDuration
+  const duration = report.listenTimeDistributionBlock?.playDuration ?? report.listenTimeBlock?.playDuration
+  const reportedDays = report.listenTimeDistributionBlock?.listenDays
   const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 6)
   return {
     days: days, rows: rows,
     title: monthly ? `${start.getFullYear()}年${start.getMonth() + 1}月` :
       `${start.getFullYear()}.${start.getMonth() + 1}.${start.getDate()} — ${end.getMonth() + 1}.${end.getDate()}`,
     totalMinutes: duration !== undefined && Number.isFinite(duration) && duration >= 0 ? duration : total,
-    listenedDays: listened, axisMinutes: Math.max(60, Math.ceil(max / 60) * 60)
+    listenedDays: listened > 0 ? listened : Math.max(0, reportedDays || 0),
+    axisMinutes: Math.max(60, Math.ceil(max / 60) * 60)
   }
 }
 

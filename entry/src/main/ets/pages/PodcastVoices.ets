@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { SheetSkinFrame } from '../components/SheetSkin'
 import { ShareSheet } from '../components/ShareSheet'
@@ -79,7 +80,7 @@ export struct PodcastVoicesPage {
       const program = await RadioService.program(PodcastService.voiceId(voice))
       if (!this.owned() || !this.alive) { return }
       await RadioPlayback.play([program])
-      if (this.alive && this.owned()) { this.pageStack.pushPathByName('PlayPage', null) }
+      if (this.alive && this.owned()) { NavGuard.openPlay(this.pageStack) }
     } catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '声音暂时无法播放') }
     finally { this.playing = false }
   }

@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { HeartLike } from '../components/HeartLike'
 import { SheetSkinFrame } from '../components/SheetSkin'
 import { SkinBackdrop } from '../components/SkinBackdrop'
@@ -26,6 +27,8 @@ import { PlayerStore } from '../stores/PlayerStore'
 import { UserProfilePageParam } from '../models/api'
 import { BubbleTip } from '../services/BubbleTip'
 import { TC } from '../services/ThemeColors'
+import { EventPrivacy } from '../services/EventPrivacy'
+import { EventPrivacySheet } from '../components/EventPrivacySheet'
 
 @Component
 export struct EventDetailPage {
@@ -50,6 +53,8 @@ export struct EventDetailPage {
   @State songLiked: boolean = false
   @State eventLikeBusy: boolean = false
   @State deletingEvent: boolean = false
+  @State privacyVisible: boolean = false
+  @State privacyBusy: boolean = false
   @State scrollOffset: number = 0
   private scroller: Scroller = new Scroller()
 
@@ -255,7 +260,7 @@ export struct EventDetailPage {
       index = queue.length - 1
     }
     await playerController.setQueue(queue, index, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private openMv(): void {
@@ -357,9 +362,42 @@ export struct EventDetailPage {
   private moreOptions(): MenuElement[] {
     const options: MenuElement[] = [{ value: '分享', action: () => this.openShare() }]
     if (this.authStore.loggedIn && this.event.user.userId.toString() === this.authStore.userId) {
+      options.push({ value: '修改可见范围', action: () => this.privacyVisible = true })
       options.push({ value: '删除', action: () => this.confirmDeleteEvent() })
     }
     return options
+  }
+
+  /** /event/privacy 是原子修改，成功后同步回列表页，失败保持原可见范围。 */
+  private async changePrivacy(privacy: number): Promise<void> {
+    if (this.privacyBusy) { return }
+    if (privacy === (this.event.privacy || 0)) {
+      this.privacyVisible = false
+      return
+    }
+    this.privacyBusy = true
+    try {
+      await EventPrivacy.set(this.event.id, privacy)
+      const updated = EventPresentation.copy(this.event)
+      updated.privacy = privacy
+      this.event = updated
+      this.pageParam.onChanged?.(this.event, false)
+      this.privacyVisible = false
+      BubbleTip.show(this.getUIContext(), `已改为「${EventPrivacy.label(privacy)}」可见`)
+    } catch (error) {
+      BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '可见范围修改失败')
+    } finally {
+      this.privacyBusy = false
+    }
+  }
+
+  @Builder
+  private skin_Privacy() {
+    SheetSkinFrame() {
+      EventPrivacySheet({ current: this.event.privacy || 0, busy: this.privacyBusy,
+        onPick: (privacy: number) => this.changePrivacy(privacy),
+        onClose: () => this.privacyVisible = false })
+    }
   }
 
   @Builder
@@ -431,7 +469,15 @@ export struct EventDetailPage {
               Column({ space: 4 }) {
                 Text(this.event.user.nickname).fontSize(14).fontWeight(FontWeight.Bold).fontColor(TC.textPrimary())
                   .onClick(() => this.openUserProfile())
-                Text(this.formatTime(this.event.showTime || this.event.eventTime || 0)).fontSize(10).fontColor(TC.textQuaternary())
+                Row({ space: 6 }) {
+                  Text(this.formatTime(this.event.showTime || this.event.eventTime || 0)).fontSize(10)
+                    .fontColor(TC.textQuaternary())
+                  if ((this.event.privacy || 0) !== EventPrivacy.PUBLIC) {
+                    Text(EventPrivacy.label(this.event.privacy || 0)).fontSize(9).fontColor(TC.accentSoft())
+                      .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                      .backgroundColor(TC.accentContainer()).borderRadius(8)
+                  }
+                }
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             }.width('100%')
             Text(this.content()).width('100%').fontSize(15).lineHeight(24).fontColor(TC.textBody())
@@ -495,7 +541,7 @@ export struct EventDetailPage {
             }
             Row() {
               Row({ space: 5 }) {
-                SymbolGlyph($r('sys.symbol.arrow_right_up_and_square')).fontSize(18).fontColor([TC.textTertiary()])
+                SymbolGlyph($r('sys.symbol.share')).fontSize(18).fontColor([TC.textTertiary()])
                 Text(`${this.event.info.shareCount}`).fontSize(11).fontColor(TC.textTertiary())
               }.layoutWeight(1).justifyContent(FlexAlign.Center).onClick(() => this.openShare())
               Row({ space: 5 }) {
@@ -538,6 +584,10 @@ export struct EventDetailPage {
           .backgroundColor('rgba(0,0,0,0.35)')
           .justifyContent(FlexAlign.Center)
           .bindMenu(this.moreOptions())
+          .bindSheet(this.privacyVisible, this.skin_Privacy(), {
+            height: 430, backgroundColor: TC.sheetBackground(), showClose: false, dragBar: true,
+            onDisappear: () => this.privacyVisible = false
+          })
         }
         if (this.shareVisible) { this.ShareOptions() }
       }.width('100%').height('100%')

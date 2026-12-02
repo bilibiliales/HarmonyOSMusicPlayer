@@ -11,6 +11,10 @@ import { LocalTrack, LocalLibrary } from './LocalLibrary'
 import { ApiClient } from './ApiClient'
 import { playerController } from './PlayerController'
 import { AuthStore } from '../stores/AuthStore'
+import { PrivateFmService } from './PrivateFmService'
+import { AppSettings } from './AppSettings'
+
+interface ListeningStatsRoute { period: string }
 
 /**
  * 桌面图标长按快捷方式的统一处理。
@@ -25,6 +29,8 @@ export class ShortcutBridge {
   static readonly HEART_MODE: string = 'heart_mode'
   static readonly SEARCH: string = 'search'
   static readonly LOCAL_MUSIC: string = 'local_music'
+  static readonly LISTENING_STATS: string = 'listening_stats'
+  static readonly PRIVATE_ROAMING: string = 'private_roaming'
 
   /** Ability 收到快捷方式 want 时调用（冷启动 onCreate 与热启动 onNewWant 都走这里）。 */
   static publish(action: string): void {
@@ -40,6 +46,19 @@ export class ShortcutBridge {
    */
   static async handle(action: string, context: common.Context, authStore: AuthStore,
     push: (name: string, param: object | null) => void, tip: (text: string) => void): Promise<void> {
+    if (action === 'open_player') { push('PlayPage', null); return }
+    if (action === ShortcutBridge.LISTENING_STATS || action === 'listening_stats_week' || action === 'listening_stats_total') {
+      const route: ListeningStatsRoute = { period: action === 'listening_stats_week' ? 'week' : 'month' }
+      push('ListeningStatsPage', route)
+      return
+    }
+    if (action === ShortcutBridge.PRIVATE_ROAMING) {
+      try {
+        await PrivateFmService.switchMode(AppSettings.fmMode, AppSettings.fmSubmode, true)
+        push('PlayPage', null)
+      } catch (error) { tip(error instanceof Error ? error.message : '私人漫游加载失败') }
+      return
+    }
     if (action === ShortcutBridge.SONG_RECOGNITION) {
       push('SongRecognitionPage', null)
       return

@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { ShortcutBridge } from '../services/ShortcutBridge'
 import { BubbleTip } from '../services/BubbleTip'
 import { LocalMusicPage } from './LocalMusic'
@@ -17,6 +18,8 @@ import { Login } from './Login'
 import { SongWiki } from './SongWiki'
 import { SearchPage } from './Search'
 import { SettingsPage } from './Settings'
+import { StatusLyricsSettingsPage } from './StatusLyricsSettings'
+import { AudioEffectsPage } from './AudioEffects'
 import { DeviceManagementPage } from './DeviceManagementPage'
 import { DeviceDetailPage, DeviceDetailParam } from './DeviceDetailPage'
 import { FanClubListPage } from './FanClubListPage'
@@ -81,6 +84,7 @@ import { FloatingMusicCard } from '../components/FloatingMusicCard'
 import { Sidebar } from '../components/Sidebar'
 import { AppBackdrop } from '../components/AppBackdrop'
 import { StartupOverlay } from '../components/StartupOverlay'
+import { StatusLyricBar } from '../components/StatusLyricBar'
 import { DecoKeys } from '../services/DecorationRuntime'
 import { DecorationCenterPage } from './DecorationCenter'
 import { DecorationEditorPage, DecorationEditorParam } from './DecorationEditor'
@@ -204,7 +208,7 @@ struct HomeIndex {
     this.musicCardBusy = true
     try {
       if (action === 'like' && !this.authStore.loggedIn) { this.pageStack.pushPathByName('LoginPage', null); return }
-      await MusicCardActionBridge.handle(action, songId, this.playerStore, this.authStore)
+      await MusicCardActionBridge.execute(action, songId, AppStorage.get<string>('musicCardRequestId') || '')
     } catch (error) {
       BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '卡片操作失败')
     } finally { this.musicCardBusy = false; this.consumeMusicCard() }
@@ -218,7 +222,7 @@ struct HomeIndex {
     if (!action) { return }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext
     ShortcutBridge.handle(action, context, this.authStore,
-      (name: string, param: object | null) => this.pageStack.pushPathByName(name, param),
+      (name: string, param: object | null) => NavGuard.push(this.pageStack, name, param),
       (text: string) => BubbleTip.show(this.getUIContext(), text))
   }
 
@@ -292,7 +296,7 @@ struct HomeIndex {
     try {
       await playerController.setQueue([song], 0, true)
       setTimeout(() => {
-        this.pageStack.pushPathByName('PlayPage', null)
+        NavGuard.openPlay(this.pageStack)
       }, 240)
     } catch (error) {
       console.error(`[HomeIndex] play opened audio failed: ${JSON.stringify(error)}`)
@@ -369,6 +373,10 @@ struct HomeIndex {
       SearchPage()
     } else if (name === 'SettingsPage') {
       SettingsPage()
+    } else if (name === 'StatusLyricsSettingsPage' || name === 'StatusLyricsSettings') {
+      StatusLyricsSettingsPage()
+    } else if (name === 'AudioEffectsPage') {
+      AudioEffectsPage()
     } else if (name === 'DeviceManagementPage') {
       DeviceManagementPage()
     } else if (name === 'DeviceDetailPage') {
@@ -560,9 +568,12 @@ struct HomeIndex {
         })
 
         FloatingMusicCard({
-          onOpen: () => this.pageStack.pushPathByName('PlayPage', null)
+          onOpen: () => NavGuard.openPlay(this.pageStack)
         })
           .position({ left: '4.26%', bottom: 70 })
+
+        // 应用内状态栏歌词：盖在页签内容之上，进入详情页后自然被 NavDestination 覆盖
+        StatusLyricBar()
 
         if (this.sidebarMounted) {
           Sidebar({

@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { ProgramMenuRow } from '../components/RadioCards'
 import { ShareSheet } from '../components/ShareSheet'
@@ -43,7 +44,7 @@ export struct RadioProgramsPage {
     this.playing = true
     try {
       await RadioPlayback.play(this.programs, index)
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
     } catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '播放失败') }
     finally { this.playing = false }
   }

@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { common } from '@kit.AbilityKit'
 import { SharePageParam } from '../models/api'
 import { ProgramItem } from '../models/home'
@@ -182,7 +183,7 @@ export struct PodcastLibrary {
       if (!this.alive) { return }
       if (programs.length === 0) { throw new Error('这个播客还没有可播放的声音') }
       await RadioPlayback.play(programs, 0)
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
     } catch (error) {
       BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '播放失败')
     } finally { this.playing = '' }

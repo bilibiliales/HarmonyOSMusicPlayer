@@ -85,7 +85,7 @@ export interface MediaSessionApi {
   activate(): Promise<void>
   destroy(): Promise<void>
   setMetadata(metadata: SessionMetadata): Promise<void>
-  setPlaybackState(state: number, position: number, loopMode: number, isFavorite?: boolean): Promise<void>
+  setPlaybackState(state: number, position: number, loopMode: number, isFavorite?: boolean, speed?: number): Promise<void>
   configureDesktopLyrics(enabled: boolean, locked: boolean): Promise<void>
   refreshDesktopLyrics(): Promise<SessionDesktopLyricStatus>
   readLyricMetadata(): Promise<SessionLyricReadback>

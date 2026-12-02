@@ -90,7 +90,7 @@ export struct YunbeiPage {
 
   private taskIcon(row: YunbeiEntry): Resource {
     if (row.title.includes('音乐') || row.title.includes('歌曲')) { return $r('sys.symbol.music') }
-    if (row.title.includes('分享')) { return $r('sys.symbol.arrow_right_up_and_square') }
+    if (row.title.includes('分享')) { return $r('sys.symbol.share') }
     if (row.title.includes('关注') || row.title.includes('资料')) { return $r('sys.symbol.person') }
     return $r('sys.symbol.checkmark_circle')
   }
