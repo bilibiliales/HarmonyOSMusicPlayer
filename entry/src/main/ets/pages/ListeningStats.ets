@@ -1,22 +1,26 @@
 import { SkinBackdrop } from '../components/SkinBackdrop'
-import { ListenDataResponse, ListenDataValue, ListenReportData, ListenReportResponse } from '../models/api'
+import { ApiParam, ListenDataResponse, ListenDataValue, ListenReportData, ListenReportResponse } from '../models/api'
 import { ApiClient } from '../services/ApiClient'
 import { AuthStore } from '../stores/AuthStore'
 import {
-  buildListeningPeriod, ListeningDay, ListeningPeriod, listeningDayBackground, listeningDayColor,
-  LISTEN_FULL_REPORT_HINT, listeningPeriodLabel
+  buildListeningPeriod, ListeningDay, ListeningPeriod, listeningCurrentPeriodEnd, listeningDayBackground,
+  listeningDayColor, listeningPeriodEnd, listeningPeriodLabel, listeningPeriodOffsetLabel,
+  listeningPeriodStart, listeningPeriodTitle, listeningTimeValue, LISTEN_FULL_REPORT_HINT
 } from '../services/ListeningFootprint'
 import { TC } from '../services/ThemeColors'
 
 /**
  * 听歌足迹。
  *
- * 「本周 / 本月」的收听时长走 `/listen/data/realtime/report?type=week|month`：
- * 接口返回的就是当前这一期（startTime = 周日或 1 号，durationDetails = 逐日分钟数），
- * 不再需要自己推 endTime，也就不会出现「点开显示上周/上月」。
+ * 「本周 / 本月」走 `/listen/data/realtime/report?type=week|month`：接口返回的就是当前这一期
+ * （startTime = 周日或 1 号，durationDetails = 逐日分钟数），所以点开就是本周 / 本月，
+ * 不会像自己推 endTime 那样翻到上周 / 上月。
  *
- * 该接口只有「收听时长分布」，单曲 / 音乐人 / 曲风等完整维度要等服务端每周日下午
- * 3 点汇总，所以图表下面只放一句「完整数据收集中…」。
+ * 翻到更早的周期时退回 `/listen/data/report?type=&endTime=`，endTime 由当前周期边界
+ * 逐级递减得到（周 −7 天、月 −该月天数），与接口的周日~周六 / 自然月切分保持一致。
+ *
+ * 两个接口都只有「收听时长分布」，单曲 / 音乐人 / 曲风这些完整维度要等服务端
+ * 每周日下午 3 点汇总，所以图表下面只放一句「完整数据收集中…」。
  */
 @Component
 export struct ListeningStatsPage {
@@ -33,14 +37,91 @@ export struct ListeningStatsPage {
   @State selectedDay: string = ''
   @State weekMessage: string = ''
   @State monthMessage: string = ''
+  /** 0 = 本周/本月；负数 = 往前翻了几个周期。周、月各自独立。 */
+  @State weekOffset: number = 0
+  @State monthOffset: number = 0
+  @State switching: boolean = false
+  /** 本周 / 本月的周期结束边界（毫秒），作为翻页基准。 */
+  @State weekBaseEnd: number = 0
+  @State monthBaseEnd: number = 0
   /** 每次数据落到界面上自增：用来重建下面的整块内容，避免参数化 @Builder 复用到旧值。 */
   @State dataRevision: number = 0
+
+  /** 已翻过的周期缓存，来回切换不再重复请求。 */
+  private reportCache: Map<string, ListenReportData> = new Map<string, ListenReportData>()
+  private emptyCache: Map<string, string> = new Map<string, string>()
+
+  private cacheKey(period: string, offset: number): string { return `${period}:${offset}` }
+
+  private offsetFor(period: string): number { return period === 'week' ? this.weekOffset : this.monthOffset }
+
+  private activeOffset(): number { return this.offsetFor(this.currentPeriod) }
+
+  /** 翻页基准：接口还没回来时先用本地算出的本周六 / 本月最后一天，翻页不用等首屏。 */
+  private baseEndFor(period: string): number {
+    const stored = period === 'week' ? this.weekBaseEnd : this.monthBaseEnd
+    return stored > 0 ? stored : listeningCurrentPeriodEnd(period)
+  }
+
+  private endTimeFor(period: string, offset: number): number {
+    return listeningPeriodEnd(period, this.baseEndFor(period), offset)
+  }
+
+  /** 该周期第一天（画日期网格用），与 endTime 同源。 */
+  private periodStartFor(period: string, offset: number): Date | null {
+    return listeningPeriodStart(period, this.baseEndFor(period), offset)
+  }
+
+  /** 首屏（realtime）成功后用它给的 startTime 校准基准，保证后续翻页与接口口径一致。 */
+  private calibrateBase(period: string, data: ListenReportData): void {
+    const start = listeningTimeValue(data.startTime)
+    if (start <= 0) { return }
+    const d = new Date(start)
+    const end = period === 'week' ? start + 6 * 24 * 60 * 60 * 1000 :
+      new Date(d.getFullYear(), d.getMonth() + 1, 0).getTime()
+    if (end <= 0) { return }
+    if (period === 'week') { this.weekBaseEnd = end } else { this.monthBaseEnd = end }
+  }
+
+  /**
+   * 返回的数据是否就是请求的那个周期。
+   * 服务端万一忽略 endTime 又回了默认周期，界面会出现「标题是上周、数据是本周」，
+   * 所以按 startTime 校验一次（拿不到 startTime 时只能信任服务端）。
+   */
+  private matchesPeriod(period: string, offset: number, data: ListenReportData): boolean {
+    const start = listeningTimeValue(data.startTime)
+    if (start <= 0) { return true }
+    const expected = this.periodStartFor(period, offset)
+    if (!expected) { return true }
+    const actual = new Date(start)
+    if (period === 'month') {
+      return actual.getFullYear() === expected.getFullYear() && actual.getMonth() === expected.getMonth()
+    }
+    // 周边界可能因时区 / 零点差一天，给 1.5 天容差
+    return Math.abs(actual.getTime() - expected.getTime()) <= 36 * 60 * 60 * 1000
+  }
 
   private activeChart(): ListeningPeriod | null { return this.currentPeriod === 'week' ? this.weekChart : this.monthChart }
 
   private activeMessage(): string { return this.currentPeriod === 'week' ? this.weekMessage : this.monthMessage }
 
-  private periodLabel(): string { return listeningPeriodLabel(this.currentPeriod) }
+  private activeChartTitle(): string {
+    const chart = this.activeChart()
+    return chart ? chart.title :
+      listeningPeriodTitle(this.currentPeriod, this.baseEndFor(this.currentPeriod), this.activeOffset())
+  }
+
+  private periodLabel(): string { return listeningPeriodOffsetLabel(this.currentPeriod, this.activeOffset()) }
+
+  /** 下一周期：最多回到最新的本周 / 本月，不能翻到未来。 */
+  private canGoNewer(): boolean { return this.activeOffset() < 0 }
+
+  /** 上一周期：限制最大回溯范围，并保证时间戳仍有效。 */
+  private canGoOlder(): boolean {
+    const next = this.activeOffset() - 1
+    if (this.currentPeriod === 'week' ? next < -104 : next < -60) { return false }
+    return this.endTimeFor(this.currentPeriod, next) > 0
+  }
 
   private switchPeriod(period: string): void {
     if (this.currentPeriod === period) { return }
@@ -48,8 +129,22 @@ export struct ListeningStatsPage {
     this.selectedDay = ''
   }
 
-  /** 当前这一期的收听时长分布（周 / 月各自一份，互不影响）。 */
-  private async fetchPeriod(period: string): Promise<ListenReportData | null> {
+  /** delta = -1 上一周期，+1 下一周期。 */
+  private async stepPeriod(delta: number): Promise<void> {
+    if (this.switching || this.loading) { return }
+    if (delta < 0 && !this.canGoOlder()) { return }
+    if (delta > 0 && !this.canGoNewer()) { return }
+    const period = this.currentPeriod
+    const next = this.offsetFor(period) + delta
+    if (period === 'week') { this.weekOffset = next } else { this.monthOffset = next }
+    this.selectedDay = ''
+    this.switching = true
+    await this.loadReport(period, next)
+    this.switching = false
+  }
+
+  /** 当前这一期：realtime 接口直接返回本周 / 本月。 */
+  private async fetchCurrent(period: string): Promise<ListenReportData | null> {
     const response = await ApiClient.get<ListenReportResponse>('/listen/data/realtime/report', [
       { key: 'type', value: period }
     ])
@@ -57,25 +152,86 @@ export struct ListeningStatsPage {
     return response.data || null
   }
 
-  private applyReport(period: string, data: ListenReportData | null, reportMessage: string): void {
+  private async fetchReport(period: string, endTime: number, seconds: boolean): Promise<ListenReportResponse> {
+    const params: ApiParam[] = [{ key: 'type', value: period }]
+    if (endTime > 0) {
+      // 先按毫秒传（与接口返回的 endTime 同单位），空数据时再退回秒
+      params.push({ key: 'endTime', value: (seconds ? Math.floor(endTime / 1000) : endTime).toString() })
+    }
+    return await ApiClient.get<ListenReportResponse>('/listen/data/report', params)
+  }
+
+  /**
+   * 历史周期：毫秒、秒各试一次，并且必须确实是这个周期。
+   * 返回 null 表示这个 endTime 拿不到可信的数据。
+   */
+  private async fetchHistory(period: string, offset: number): Promise<ListenReportData | null> {
+    const endTime = this.endTimeFor(period, offset)
+    if (endTime <= 0) { return null }
+    const attempts: boolean[] = [false, true]
+    for (const seconds of attempts) {
+      const response = await this.fetchReport(period, endTime, seconds)
+      if (response.code === 200 && response.data && this.matchesPeriod(period, offset, response.data)) {
+        return response.data
+      }
+    }
+    return null
+  }
+
+  private applyReport(period: string, offset: number, data: ListenReportData | null, errorMessage: string): void {
+    // 异步返回时用户可能已翻到别的周期，此时结果只留在缓存里，不覆盖当前展示
+    if (this.offsetFor(period) !== offset) { return }
     const monthly = period === 'month'
-    const chart = data ? buildListeningPeriod(data, monthly) : null
+    // 网格优先用接口返回的 startTime（那是这份数据的权威周期）；
+    // 只有接口没给 startTime 时，才用与 endTime 同源的周期起点兜底，保证不会画错周期。
+    const hasApiStart = data !== null && listeningTimeValue(data.startTime) > 0
+    const start = !hasApiStart && offset !== 0 ? this.periodStartFor(period, offset) : null
+    const chart = data ? buildListeningPeriod(data, monthly, new Date(), start ?? undefined) : null
     if (period === 'week') {
       this.weekChart = chart
-      this.weekMessage = reportMessage
+      this.weekMessage = errorMessage
     } else {
       this.monthChart = chart
-      this.monthMessage = reportMessage
+      this.monthMessage = errorMessage
     }
     this.dataRevision++
   }
 
-  private async loadPeriod(period: string): Promise<void> {
+  private async loadReport(period: string, offset: number): Promise<void> {
+    const key = this.cacheKey(period, offset)
+    if (this.reportCache.has(key)) {
+      this.applyReport(period, offset, this.reportCache.get(key) ?? null, '')
+      return
+    }
+    if (this.emptyCache.has(key)) {
+      this.applyReport(period, offset, null, this.emptyCache.get(key) || '该周期暂无听歌足迹')
+      return
+    }
+    let currentError = ''
     try {
-      const data = await this.fetchPeriod(period)
-      this.applyReport(period, data, data ? '' : `${listeningPeriodLabel(period)}还没有收听记录`)
+      let data: ListenReportData | null = null
+      if (offset === 0) {
+        try {
+          data = await this.fetchCurrent(period)
+        } catch (error) {
+          currentError = error instanceof Error ? error.message : '听歌足迹加载失败'
+        }
+        // realtime 挂了就退回旧接口，endTime 用本周六 / 本月最后一天，同样是当前这一期
+        if (!data) { data = await this.fetchHistory(period, 0) }
+      } else {
+        data = await this.fetchHistory(period, offset)
+      }
+      if (!data) {
+        throw new Error(currentError ||
+          (offset === 0 ? `${listeningPeriodLabel(period)}还没有收听记录` : '该周期暂无听歌足迹'))
+      }
+      if (offset === 0) { this.calibrateBase(period, data) }
+      this.reportCache.set(key, data)
+      this.applyReport(period, offset, data, '')
     } catch (error) {
-      this.applyReport(period, null, error instanceof Error ? error.message : '听歌足迹加载失败')
+      const text = error instanceof Error ? error.message : '听歌报告加载失败'
+      this.emptyCache.set(key, text)
+      this.applyReport(period, offset, null, text)
     }
   }
 
@@ -100,7 +256,11 @@ export struct ListeningStatsPage {
     this.message = ''
     this.weekMessage = ''
     this.monthMessage = ''
-    await Promise.all([this.loadTotal(), this.loadPeriod('week'), this.loadPeriod('month')])
+    await Promise.all([
+      this.loadTotal(),
+      this.loadReport('week', this.weekOffset),
+      this.loadReport('month', this.monthOffset)
+    ])
     if (!this.total && !this.weekChart && !this.monthChart) {
       this.message = this.activeMessage() || '暂无听歌足迹'
     }
@@ -108,10 +268,16 @@ export struct ListeningStatsPage {
   }
 
   private async retryCurrent(): Promise<void> {
-    this.loading = true
-    await this.loadPeriod(this.currentPeriod)
+    if (this.switching) { return }
+    const period = this.currentPeriod
+    const offset = this.activeOffset()
+    const key = this.cacheKey(period, offset)
+    this.reportCache.delete(key)
+    this.emptyCache.delete(key)
+    this.switching = true
+    await this.loadReport(period, offset)
+    this.switching = false
     if (!this.total) { await this.loadTotal() }
-    this.loading = false
   }
 
   private totalDuration(): number {
@@ -176,13 +342,50 @@ export struct ListeningStatsPage {
     }.width('100%')
   }
 
+  private navigatorHint(): string {
+    if (this.switching) { return '正在加载该周期…' }
+    return `${listeningPeriodOffsetLabel(this.currentPeriod, this.activeOffset())} · 左右箭头切换周期`
+  }
+
+  /** 左箭头 = 上一周期，右箭头 = 下一周期；周 / 月各自独立，最多回到最新的一期。 */
+  @Builder
+  private PeriodNavigator() {
+    Row({ space: 12 }) {
+      Row() {
+        SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([TC.textPrimary()])
+      }
+      .width(38).height(38).borderRadius(19)
+      .backgroundColor(TC.surfaceRaised())
+      .justifyContent(FlexAlign.Center)
+      .opacity(this.canGoOlder() && !this.switching ? 1 : 0.35)
+      .onClick(() => this.stepPeriod(-1))
+
+      Column({ space: 3 }) {
+        Text(this.activeChartTitle()).fontSize(14).fontWeight(FontWeight.Medium)
+          .fontColor(TC.textPrimary()).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.navigatorHint())
+          .fontSize(10).fontColor(TC.textTertiary()).maxLines(1)
+      }.layoutWeight(1).alignItems(HorizontalAlign.Center)
+
+      Row() {
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(20).fontColor([TC.textPrimary()])
+      }
+      .width(38).height(38).borderRadius(19)
+      .backgroundColor(TC.surfaceRaised())
+      .justifyContent(FlexAlign.Center)
+      .opacity(this.canGoNewer() && !this.switching ? 1 : 0.35)
+      .onClick(() => this.stepPeriod(1))
+    }
+    .width('100%').height(58).padding({ left: 16, right: 16 })
+  }
+
   /** 副标题：完整报告的服务端产出时间。 */
   @Builder
   private UpdateHint() {
     Row({ space: 6 }) {
       SymbolGlyph($r('sys.symbol.clock')).fontSize(12).fontColor([TC.textTertiary()])
       Text(LISTEN_FULL_REPORT_HINT).fontSize(11).fontColor(TC.textTertiary())
-    }.width('100%').justifyContent(FlexAlign.Center).padding({ top: 8, bottom: 4 })
+    }.width('100%').justifyContent(FlexAlign.Center).padding({ top: 2, bottom: 4 })
   }
 
   @Builder
@@ -288,7 +491,7 @@ export struct ListeningStatsPage {
     }.width('100%').padding(20).backgroundColor(TC.surfaceCard()).borderRadius(22)
   }
 
-  /** realtime 接口只有时长分布：单曲 / 音乐人 / 曲风要等完整报告汇总。 */
+  /** 当前周期只有时长分布：单曲 / 音乐人 / 曲风要等完整报告汇总。 */
   @Builder
   private FullReportPending() {
     Column({ space: 8 }) {
@@ -318,6 +521,7 @@ export struct ListeningStatsPage {
         .height(56).width('100%').padding({ left: 16, right: 16 })
 
         this.PeriodTabs()
+        this.PeriodNavigator()
         this.UpdateHint()
 
         if (this.loading) {
@@ -339,9 +543,9 @@ export struct ListeningStatsPage {
           Scroll() {
             // Scroll 只允许一个子组件，ForEach 包一层 Column 再放进去
             Column() {
-              // 用周期 + 数据版本做 key：换周期或新数据到达时整块重建，
+              // 用周期 + 偏移 + 数据版本做 key：换周期或新数据到达时整块重建，
               // 避免有参 @Builder 复用旧值导致「标题变了、下面还是上一份数据」。
-              ForEach([`${this.currentPeriod}:${this.dataRevision}`], (token: string) => {
+              ForEach([`${this.currentPeriod}:${this.activeOffset()}:${this.dataRevision}`], (token: string) => {
                 Column({ space: 16 }) {
                   if (this.activeChart()) {
                     if (this.currentPeriod === 'week' && this.weekChart) {
@@ -349,7 +553,8 @@ export struct ListeningStatsPage {
                     } else if (this.currentPeriod === 'month' && this.monthChart) {
                       this.DurationCard(this.monthChart, this.periodLabel())
                     }
-                    this.FullReportPending()
+                    // 历史周期来自 /listen/data/report，这一版只展示时长分布，不再铺完整维度
+                    if (this.activeOffset() === 0) { this.FullReportPending() }
                   } else {
                     Text(this.activeMessage() || '暂无该周期的听歌数据').width('100%').fontSize(13)
                       .fontColor(TC.textSecondary()).textAlign(TextAlign.Center).padding(24)

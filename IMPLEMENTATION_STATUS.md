@@ -344,3 +344,26 @@ to the same property in base type 'CustomComponent'.
 - 回归 `tools/check_listening_period.cjs` 重写：用接口样例（week 765 分钟 4 天 / month 433 分钟 2 天）
   验证 7 根柱子、5 行日历、future 标记、总时长与已听天数，并静态断言页面/卡片只用 realtime、
   不再出现 `endTime` 与旧接口。
+
+## 修复：听歌足迹的历史周 / 历史月要能继续看
+
+上一版为了修「点开显示上周 / 上月」，把周期翻页整套删掉了，结果前面的若干周、若干月都看不了。
+现在改成两条通道并存：
+
+- **当前这一期（offset = 0）**：`GET /listen/data/realtime/report?type=week|month`。
+  它返回的就是本周 / 本月（`startTime` = 周日或 1 号），不存在推错 `endTime` 的问题。
+- **历史周期（offset < 0）**：`GET /listen/data/report?type=&endTime=`，`endTime` 由当前周期边界
+  逐级递减（周 −7 天、月 −该月天数）。边界基准优先用 realtime 返回的 `startTime` 推算
+  （周 +6 天、月取当月最后一天），接口没回来时用本地算出的本周六 / 本月最后一天兜底，
+  所以首屏还没加载完也能直接往前翻。
+- realtime 请求失败时退回同一个 `endTime` 的旧接口，不会因为一个接口挂了就整页空白。
+
+`services/ListeningFootprint.ets` 重新导出 `listeningCurrentPeriodEnd` / `listeningPeriodEnd` /
+`listeningPeriodStart` / `listeningPeriodTitle` / `listeningPeriodOffsetLabel`，
+`pages/ListeningStats.ets` 恢复 `weekOffset` / `monthOffset`（各自独立）、`PeriodNavigator`
+（左右箭头，首尾置灰）、`period:offset` 的请求缓存，以及 `startTime` 的 `matchesPeriod` 校验
+（服务端忽略 `endTime` 时宁可显示暂无，也不张冠李戴）。标题按偏移显示「本周 / 上周 / N 周前」
+「本月 / 上月 / N 个月前」。
+
+页面形状仍是上一轮定的：周只画柱状图、月只画日历，「完整数据收集中…」只出现在当前周期
+（历史周期的完整维度这一版没有铺开）。桌面卡片不变，只取本周 + 本月。
