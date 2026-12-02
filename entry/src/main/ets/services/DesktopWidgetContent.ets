@@ -7,7 +7,7 @@ import { ListenDataResponse, ListenReportResponse, LikeListResponse, ApiParam, m
 import { PersonalFmResponse } from '../models/home'
 import { songItemType } from '../models/music'
 import { VipSignInfo } from '../models/vipSign'
-import { buildListeningPeriod, ListeningDay, ListeningPeriod, listeningCurrentPeriodEnd, listeningDateKey } from './ListeningFootprint'
+import { buildListeningPeriod, ListeningDay, ListeningPeriod, listeningDateKey } from './ListeningFootprint'
 import { FmRoamingApi, FmQuickScene } from './FmRoamingApi'
 
 export class CalendarWidgetContent {
@@ -225,12 +225,11 @@ export class DesktopWidgetContent {
         DesktopWidgetContent.save(context, DesktopWidgetContent.FOOTPRINT_FILE, value)
         return
       }
-      // 不带 endTime 接口只回上一个完整周期（卡片会显示上周/上月），
-      // 这里显式带上本周 / 本月的边界，哪怕这一周还没过完。
-      const now = new Date()
+      // 本周 / 本月直接用 realtime 接口：它返回的就是当前这一期，
+      // 不需要自己推 endTime，也就不会拿到上周 / 上月。
       const reports = await Promise.allSettled([
-        DesktopWidgetContent.report('month', listeningCurrentPeriodEnd('month', now)),
-        DesktopWidgetContent.report('week', listeningCurrentPeriodEnd('week', now)),
+        ApiClient.get<ListenReportResponse>('/listen/data/realtime/report', [{ key: 'type', value: 'month' }]),
+        ApiClient.get<ListenReportResponse>('/listen/data/realtime/report', [{ key: 'type', value: 'week' }]),
         ApiClient.get<ListenDataResponse>('/listen/data/total')
       ])
       const month = reports[0]
@@ -265,23 +264,6 @@ export class DesktopWidgetContent {
       value.fetchedAt = Date.now()
       DesktopWidgetContent.save(context, DesktopWidgetContent.FOOTPRINT_FILE, value)
     }
-  }
-
-  /** 取某个周期的听歌报告：毫秒拿不到再退回秒级（有的代理只认秒）。 */
-  private static async fetchReport(period: string, endTime: number): Promise<ListenReportResponse> {
-    const params: ApiParam[] = [{ key: 'type', value: period }, { key: 'endTime', value: endTime.toString() }]
-    const response = await ApiClient.get<ListenReportResponse>('/listen/data/report', params)
-    if (response.code === 200 && response.data) { return response }
-    return await ApiClient.get<ListenReportResponse>('/listen/data/report', [
-      { key: 'type', value: period }, { key: 'endTime', value: Math.floor(endTime / 1000).toString() }
-    ])
-  }
-
-  /** 当前周期：先用本周六 / 本月最后一天 0 点，取不到再用「此刻」（有的代理只认当前时间）。 */
-  private static async report(period: string, endTime: number): Promise<ListenReportResponse> {
-    const response = await DesktopWidgetContent.fetchReport(period, endTime)
-    if (response.code === 200 && response.data) { return response }
-    return await DesktopWidgetContent.fetchReport(period, Date.now())
   }
 
   /** 无数据也画出当前月份；reported=false，不制造收听记录。 */

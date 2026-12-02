@@ -318,3 +318,29 @@ to the same property in base type 'CustomComponent'.
   去掉旋转 45° 的小尖角，不再使用强调色——它不常用，不该抢视线。
 
 回归：`tools/check_drag_reorder.cjs`（落点函数边界 + 三处手势/复位/整行跟手/入口配色）。
+
+## 听歌足迹改用 realtime 接口
+
+之前用 `/listen/data/report` 自己推 `endTime` 去凑「本周/本月」，口径和接口不一致（还容易翻到上周/上月）。
+现在统一走 `/listen/data/realtime/report?type=week|month`——它返回的就是当前这一期：
+
+```
+{ code, data: { type, startTime, endTime,
+    listenTimeDistributionBlock: { playDuration, listenDays, durationDetails: [{ period, duration, ... }] } } }
+```
+
+- `services/ListeningFootprint.ets` 精简：删掉 `listeningCurrentPeriodEnd` / `listeningPeriodEnd` /
+  `listeningPeriodStart` / `listeningPeriodTitle` / `listeningPeriodOffsetLabel`（周期推算全部不需要了），
+  只保留 `buildListeningPeriod` + 日期/配色工具，新增常量 `LISTEN_FULL_REPORT_HINT = '周日下午 3 点更新'`。
+  `buildListeningPeriod` 直接用接口的 `startTime` 作为这一期第一天（周日 / 1 号），逐日分钟数取
+  `durationDetails`，总时长取 `playDuration`，`listenDays` 只做兜底。
+- `pages/ListeningStats.ets`：只保留「周报 / 月报」两个 tab，点开默认本周，没有左右翻页
+  （realtime 只有当前周期）。周画柱状图、月画日历；图表下面是「完整数据收集中…」提示卡片，
+  副标题写「周日下午 3 点更新」——因为单曲/音乐人/曲风这些维度 realtime 接口不返回，
+  要等服务端每周日下午 3 点汇总。整块详情（Top 单曲、音乐人、曲风、年代、语言、时段分布）随之删除。
+- `services/DesktopWidgetContent.ets`：卡片同样改成 realtime 接口取本月 + 本周，删掉 `fetchReport` /
+  `report` 的 endTime 与秒级重试逻辑；`code=200` 但无 data 时仍然清空对应缓存，避免挂着旧周期。
+  周卡继续画 7 根柱子、月卡继续画日历，只展示本周/本月。
+- 回归 `tools/check_listening_period.cjs` 重写：用接口样例（week 765 分钟 4 天 / month 433 分钟 2 天）
+  验证 7 根柱子、5 行日历、future 标记、总时长与已听天数，并静态断言页面/卡片只用 realtime、
+  不再出现 `endTime` 与旧接口。
