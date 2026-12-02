@@ -8,7 +8,7 @@
 @Component
 export struct StatusLyricBar {
   @Consume('topAvoidHeight') topAvoidHeight: number
-  @StorageProp('statusLyricsEnabled') enabled: boolean = false
+  @StorageProp('statusLyricsEnabled') lyricEnabled: boolean = false
   @StorageProp('statusLyricText') text: string = ''
   @StorageProp('statusLyricColor') lyricColor: string = '#FFFFFF'
   @StorageProp('statusLyricFontSize') lyricFontSize: number = 14
@@ -19,7 +19,7 @@ export struct StatusLyricBar {
   @StorageProp('statusLyricOffsetY') lyricOffsetY: number = 0
 
   private visible(): boolean {
-    return this.enabled && this.text.length > 0
+    return this.lyricEnabled && this.text.length > 0
   }
 
   private pillHeight(): number {

@@ -15,7 +15,7 @@ const SLEEP_GAP: number = 12
 @Component
 export struct SleepTimerSheet {
   onClose: () => void = () => {}
-  @State enabled: boolean = false
+  @State timerEnabled: boolean = false
   @State remainingMs: number = 0
   @State stopAfterSong: boolean = false
   @State selectedMinutes: number = 30
@@ -36,7 +36,7 @@ export struct SleepTimerSheet {
   }
 
   private sync(): void {
-    this.enabled = SleepTimerService.enabled
+    this.timerEnabled = SleepTimerService.enabled
     this.remainingMs = SleepTimerService.remainingMs
     this.stopAfterSong = SleepTimerService.stopAfterSong
     if (SleepTimerService.enabled) {
@@ -46,13 +46,13 @@ export struct SleepTimerSheet {
   }
 
   private statusText(): string {
-    if (!this.enabled) { return '选择时长后开始倒计时，仅在播放时递减' }
+    if (!this.timerEnabled) { return '选择时长后开始倒计时，仅在播放时递减' }
     if (this.stopAfterSong) { return '倒计时结束后将播完当前歌曲再暂停' }
     return '倒计时归零将立即暂停播放'
   }
 
   private customActive(): boolean {
-    return this.enabled && this.selectedMinutes < 0
+    return this.timerEnabled && this.selectedMinutes < 0
   }
 
   private customLabel(): string {
@@ -105,14 +105,14 @@ export struct SleepTimerSheet {
       Text(`${minutes}`)
         .fontSize(Math.round(this.diameter * 0.24))
         .fontWeight(FontWeight.Bold)
-        .fontColor(this.enabled && this.selectedMinutes === minutes ? TC.textOnAccent() : TC.textPrimary())
+        .fontColor(this.timerEnabled && this.selectedMinutes === minutes ? TC.textOnAccent() : TC.textPrimary())
       Text('分钟')
         .fontSize(9)
-        .fontColor(this.enabled && this.selectedMinutes === minutes ? TC.textOnAccent() : TC.textSecondary())
+        .fontColor(this.timerEnabled && this.selectedMinutes === minutes ? TC.textOnAccent() : TC.textSecondary())
     }
     .width(this.diameter).height(this.diameter)
     .borderRadius(this.diameter / 2)
-    .backgroundColor(this.enabled && this.selectedMinutes === minutes ? TC.accent() : TC.surfaceInset())
+    .backgroundColor(this.timerEnabled && this.selectedMinutes === minutes ? TC.accent() : TC.surfaceInset())
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .onClick(() => this.selectMinutes(minutes))
@@ -141,7 +141,7 @@ export struct SleepTimerSheet {
           Column({ space: 4 }) {
             Row({ space: 10 }) {
               Text('定时关闭').fontSize(17).fontWeight(FontWeight.Bold).fontColor(TC.textPrimary()).layoutWeight(1)
-              if (this.enabled) {
+              if (this.timerEnabled) {
                 Text(SleepTimerService.format(this.remainingMs))
                   .fontSize(20).fontWeight(FontWeight.Bold).fontColor(TC.accent())
               }
@@ -199,7 +199,7 @@ export struct SleepTimerSheet {
                 Text('开启定时关闭').fontSize(13).fontColor(TC.textBody())
                 Text('倒计时仅在播放时递减').fontSize(10).fontColor(TC.textQuaternary())
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              Toggle({ type: ToggleType.Switch, isOn: this.enabled })
+              Toggle({ type: ToggleType.Switch, isOn: this.timerEnabled })
                 .selectedColor(TC.accent())
                 .onChange((on: boolean) => this.toggleEnabled(on))
             }
@@ -222,7 +222,7 @@ export struct SleepTimerSheet {
             .backgroundColor(TC.surfaceInset()).borderRadius(14)
           }.width('100%')
 
-          if (this.enabled) {
+          if (this.timerEnabled) {
             Button('取消定时关闭')
               .width('100%').height(42).fontSize(13)
               .backgroundColor(TC.accentContainer()).fontColor(TC.accentSoft()).borderRadius(14)

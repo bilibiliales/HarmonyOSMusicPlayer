@@ -280,3 +280,20 @@
   （`services/EventPrivacy.ets` → `/event/privacy?evId=&privacy=`，0 所有人 / 1 我关注的人 /
   6 互相关注的人 / 2 仅自己）。半模态四选一，成功后回写列表并显示可见性徽标，失败保持原值。
   `UserEventItem` 补了可选 `privacy` 字段，`EventPresentation.copy` 同步透传，避免点赞/删除后被抹掉。
+
+## 编译修复：组件成员不能叫 enabled
+
+ArkTS 的自定义组件继承 `CustomComponent`，它的通用属性方法（`enabled` / `visibility` /
+`opacity` / `id` / `width` ...）已经占用了这些名字。struct 里再声明同名成员会直接编译失败：
+
+```
+10505001 Property 'enabled' in type 'SleepTimerSheet' is not assignable
+to the same property in base type 'CustomComponent'.
+```
+
+- `components/SleepTimerSheet.ets`：`@State enabled` → `@State timerEnabled`（`this.enabled` 9 处同步改名）。
+- `components/StatusLyricBar.ets`：`@StorageProp('statusLyricsEnabled') enabled` → `lyricEnabled`。
+  AppStorage 的 key 仍是 `statusLyricsEnabled`，服务端写入口不用改。
+- 新增 `tools/check_component_members.cjs`：扫描全仓 `@State/@Prop/@Link/@StorageProp/...`
+  成员，命中 32 个通用属性名即失败，顺带锁定这两个组件的改名。这类问题脚本转译发现不了，
+  只有 DevEco 编译才报，所以必须静态拦。
