@@ -1,13 +1,18 @@
+import { TC } from '../services/ThemeColors'
+import { dragDropIndex } from '../services/DragReorder'
+
 /**
  * 拼图模式：9 块封面碎片拼回原图。
  *
- * 交互保留「长按拖动交换」，并补上「点两块直接交换」的兜底：
- *  - 拖拽手势只挂在最外层 Stack 上（顺序识别：长按成功后才轮到平移），
+ * 交互只保留一种：**长按后拖动，松手时按碎片中心落点大致所在的格子交换**。
+ * 点击不再参与交换（此前「长按浮起 + 再点另一块」会显得生硬，用户已否决）。
+ *
+ * 实现要点：
+ *  - 拖拽手势只挂在最外层 Stack 上（Sequence：长按成功后才轮到平移），
  *    九块碎片自身不带手势，状态刷新不会打断正在进行的拖拽；
  *  - ForEach 用「格子序号」做 key（位置永远不变），格子里的图块按 `tiles[序号]`
- *    从 @State 读取——这样交换后画面才会跟着换。之前把 `tile` 作为 ForEach
- *    参数捕获进去，节点被复用、参数不会更新，就会出现「拖了但两块没变」。
- *  - 长按抬起后碎片保持浮起，再点另一块也能交换。
+ *    从 @State 读取——这样交换后画面才会跟着换；
+ *  - 拖动过程中实时高亮「将要落到的格子」，松手前就能看清会和哪一块换。
  */
 @Component
 export struct CoverPuzzle {
@@ -20,10 +25,8 @@ export struct CoverPuzzle {
   @State dragging: number = -1
   @State moveX: number = 0
   @State moveY: number = 0
-  /** 长按之后是否真的平移过：抬起时用它决定「落在目标格」还是「保持浮起」。 */
+  /** 长按之后是否真的平移过：没动过就当作取消，不做交换。 */
   private panned: boolean = false
-  /** 长按 / 落子之后系统还会补一次 click，用它把这期间的点击吞掉。 */
-  private clickGuardUntil: number = 0
   private cells: number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8]
 
   aboutToAppear(): void { this.shuffle() }
@@ -61,34 +64,21 @@ export struct CoverPuzzle {
     this.cancelDrag()
   }
 
-  /** 松手时按位移把碎片落到最近的格子上。 */
-  private drop(index: number): void {
+  /** 拖动中的碎片中心落在哪个格子：按位移除以格宽四舍五入，越界钳到边上。 */
+  private targetOf(index: number): number {
+    if (index < 0 || index > 8) { return index }
     const edge = this.cell()
-    if (edge <= 0) { this.cancelDrag(); return }
-    const column = Math.max(0, Math.min(2, Math.round(index % 3 + this.moveX / edge)))
-    const row = Math.max(0, Math.min(2, Math.round(Math.floor(index / 3) + this.moveY / edge)))
-    const target = row * 3 + column
-    if (target === index) {
-      // 没真正移动：回到原位，但仍保持选中，方便再点另一块交换。
-      this.moveX = 0
-      this.moveY = 0
-      this.panned = false
-      return
-    }
-    // 拖拽落子后系统还会补一次 click，这里吞掉，避免碎片又被「选中」浮起。
-    this.clickGuardUntil = Date.now() + 250
-    this.swap(index, target)
+    if (edge <= 0) { return index }
+    const column = dragDropIndex(index % 3, this.moveX, edge, 3)
+    const row = dragDropIndex(Math.floor(index / 3), this.moveY, edge, 3)
+    return row * 3 + column
   }
 
-  /** 点一下：选中自己，或与已浮起的那块交换。 */
-  private tapTile(position: number): void {
-    if (Date.now() < this.clickGuardUntil) { return }
-    if (this.dragging === position) { this.cancelDrag(); return }
-    if (this.dragging >= 0) { this.swap(this.dragging, position); return }
-    this.dragging = position
-    this.moveX = 0
-    this.moveY = 0
-    this.panned = false
+  /** 松手：落到哪个格就和哪一块交换。 */
+  private drop(index: number): void {
+    const target = this.targetOf(index)
+    if (target === index) { this.cancelDrag(); return }
+    this.swap(index, target)
   }
 
   build() {
@@ -104,7 +94,11 @@ export struct CoverPuzzle {
               })
           }
           .width(this.cell()).height(this.cell()).clip(true)
-          .border({ width: 1, color: '#66333333' })
+          // 拖动时把「将要落到的格子」描一圈强调色，松手前就知道会和哪一块换。
+          .border({
+            width: this.dragging >= 0 && this.targetOf(this.dragging) === position ? 2 : 1,
+            color: this.dragging >= 0 && this.targetOf(this.dragging) === position ? TC.accent() : '#66333333'
+          })
           .position({ x: position % 3 * this.cell(), y: Math.floor(position / 3) * this.cell() })
           .translate({ x: this.dragging === position ? this.moveX : 0, y: this.dragging === position ? this.moveY : 0 })
           .scale({ x: this.dragging === position ? 1.06 : 1, y: this.dragging === position ? 1.06 : 1 })
@@ -115,7 +109,6 @@ export struct CoverPuzzle {
             offsetX: 0,
             offsetY: this.dragging === position ? 6 : 0
           })
-          .onClick(() => this.tapTile(position))
         }, (position: number) => String(position))
       }
       .width(this.puzzleEdge).height(this.puzzleEdge)
@@ -134,7 +127,6 @@ export struct CoverPuzzle {
               this.moveX = 0
               this.moveY = 0
               this.panned = false
-              this.clickGuardUntil = Date.now() + 400
             }),
           PanGesture({ direction: PanDirection.All, distance: 1 })
             .onActionUpdate((event: GestureEvent) => {
@@ -144,14 +136,18 @@ export struct CoverPuzzle {
               this.moveY = event.offsetY
             })
             .onActionEnd(() => {
-              if (this.dragging >= 0 && this.panned) { this.drop(this.dragging) }
+              if (this.dragging >= 0 && this.panned) { this.drop(this.dragging) } else { this.cancelDrag() }
             })
-            .onActionCancel(() => { if (this.dragging >= 0 && this.panned) { this.drop(this.dragging) } })
+            .onActionCancel(() => { this.cancelDrag() })
         )
       )
+      // 只是长按没拖动就抬手：Sequence 里 Pan 不会触发，这里兜底收回浮起状态。
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Up && this.dragging >= 0 && !this.panned) { this.cancelDrag() }
+      })
 
       Text(this.tiles.every((piece: number, index: number) => piece === index) ? '拼图完成！' :
-        this.dragging >= 0 ? '再点另一块即可交换位置' : '长按拖动交换位置，也可以点两块直接交换')
+        this.dragging >= 0 ? '松手后与高亮的那一块交换' : '长按一块拼图后拖动，松手即与落点处的拼图交换')
         .fontSize(11).fontColor('#BBBBBB')
       if (this.showLyricShortcut) {
         Text('查看歌词').fontSize(13).fontColor('#FFFFFF').padding({ top: 4, bottom: 4 }).onClick(this.onShowLyrics)

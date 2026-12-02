@@ -61,6 +61,10 @@ import { PLAYBACK_RATES, nearestPlaybackRate } from '../services/PlaybackRate'
 import { RecommendTrash } from '../services/RecommendTrash'
 import { SleepTimerService } from '../services/SleepTimerService'
 import { SleepTimerSheet } from '../components/SleepTimerSheet'
+import { dragDropIndex } from '../services/DragReorder'
+
+/** 播放队列每行高度（与 ListItem 一致）：拖动换位按「位移 ÷ 行高」算落点。 */
+const QUEUE_ROW_HEIGHT: number = 58
 
 @Component
 export struct Play {
@@ -69,23 +73,36 @@ export struct Play {
   @State queueBatchBusy: boolean = false
   @State queueBatchMessage: string = ''
   @State batchCollectSongs: songItemType[] = []
+  @State queueDragIndex: number = -1
+  @State queueDragOffset: number = 0
   private queueDragSong?: songItemType
-  private queueDragIndex: number = -1
-  private finishQueueDrag(to: number): void {
-    const from = this.queueDragIndex
-    const song = this.queueDragSong
-    this.queueDragSong = undefined
-    this.queueDragIndex = -1
-    if (!song || this.queueSelecting || this.queueBatchBusy || this.playerStore.queue[from] !== song) { return }
-    playerController.moveQueueItem(from, to)
+
+  /** 长按整行开始拖动：整行跟着手指走（抓手只是视觉提示）。 */
+  private beginQueueDrag(index: number, song: songItemType): void {
+    if (this.queueSelecting || this.queueBatchBusy) { return }
+    this.queueDragIndex = index
+    this.queueDragSong = song
+    this.queueDragOffset = 0
   }
 
-  @Builder
-  private QueueDragPreview(index: number) {
-    Row({ space: 10 }) {
-      SymbolGlyph($r('sys.symbol.music')).fontSize(20).fontColor([TC.accent()])
-      Text(this.playerStore.queue[index]?.name || '').fontSize(14).fontColor(TC.textPrimary()).maxLines(1)
-    }.padding(16).backgroundColor(TC.surfaceCard()).borderRadius(14)
+  /** 拖动中松手会落到的那一行（用来高亮提示）。 */
+  private queueDropTarget(): number {
+    if (this.queueDragIndex < 0) { return -1 }
+    return dragDropIndex(this.queueDragIndex, this.queueDragOffset, QUEUE_ROW_HEIGHT, this.playerStore.queue.length)
+  }
+
+  /** 松手：落到第几行就和第几行换位置。 */
+  private endQueueDrag(): void {
+    const from = this.queueDragIndex
+    const song = this.queueDragSong
+    const offset = this.queueDragOffset
+    this.queueDragIndex = -1
+    this.queueDragSong = undefined
+    this.queueDragOffset = 0
+    if (from < 0 || !song || this.queueSelecting || this.queueBatchBusy) { return }
+    if (this.playerStore.queue[from] !== song) { return }
+    const to = dragDropIndex(from, offset, QUEUE_ROW_HEIGHT, this.playerStore.queue.length)
+    if (to !== from) { playerController.moveQueueItem(from, to) }
   }
 
   private selectedQueueSongs(): songItemType[] {
@@ -1889,33 +1906,22 @@ export struct Play {
   }
 
   /**
-   * 「播放页底部功能自定义」入口：菜单最底部居中一颗独立气泡。
-   * 不跟随上面的列表行，用强调色实心胶囊 + 下方小尖角，视觉上明显是另一件事。
+   * 「播放页底部功能自定义」入口：菜单最底部居中一颗独立胶囊。
+   * 不跟随上面的列表行，但也不再抢眼——半透明灰底 + 白字，没有小尖角，
+   * 只是安静地待在最后一行，避免把不常用的设置项做成视觉焦点。
    */
   @Builder
   private CustomizeBubble() {
-    Column() {
-      Row({ space: 7 }) {
-        SymbolGlyph($r('sys.symbol.list_bullet')).fontSize(15).fontColor([TC.textOnAccent()])
-        Text('播放页底部功能自定义').fontSize(13).fontColor(TC.textOnAccent())
-        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([TC.textOnAccent()])
-      }
-      .padding({ left: 16, right: 12, top: 9, bottom: 9 })
-      .backgroundColor(TC.accent())
-      .borderRadius(20)
-      .onClick(() => { this.closeSheet(); this.customizeVisible = true })
-
-      // 气泡尖角：旋转 45° 的小方块，压在胶囊下沿融进去
-      Row()
-        .width(10).height(10)
-        .backgroundColor(TC.accent())
-        .borderRadius(2)
-        .rotate({ angle: 45 })
-        .margin({ top: -6 })
+    Row({ space: 7 }) {
+      SymbolGlyph($r('sys.symbol.list_bullet')).fontSize(15).fontColor(['#FFFFFF'])
+      Text('播放页底部功能自定义').fontSize(13).fontColor('#FFFFFF')
+      SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor(['#FFFFFF']).opacity(0.72)
     }
-    .width('100%')
-    .alignItems(HorizontalAlign.Center)
-    .padding({ top: 16, bottom: 4 })
+    .padding({ left: 16, right: 12, top: 9, bottom: 9 })
+    .backgroundColor('rgba(118,118,128,0.58)')
+    .borderRadius(20)
+    .margin({ top: 16, bottom: 4 })
+    .onClick(() => { this.closeSheet(); this.customizeVisible = true })
   }
 
   @Builder
@@ -2153,21 +2159,49 @@ export struct Play {
                 .onClick(() => { if (this.queueSelecting) { this.toggleQueueSelection(index) } else { this.selectQueueSong(index) } })
               if (!this.queueSelecting) {
                 SymbolGlyph($r('sys.symbol.line_3_horizontal')).fontSize(18).fontColor([TC.textSecondary()])
-                  .width(32).height(40).draggable(!this.queueBatchBusy)
+                  .width(34).height(44)
                   .accessibilityText('按住拖动调整顺序')
-                  .onDragStart(() => {
-                    this.queueDragSong = item; this.queueDragIndex = index
-                    return () => { this.QueueDragPreview(index) }
-                  })
-                  .onDragEnd(() => { this.queueDragSong = undefined; this.queueDragIndex = -1 })
                 SymbolGlyph($r('sys.symbol.xmark')).fontSize(15).fontColor([TC.textQuaternary()])
                   .onClick(() => playerController.removeAt(index))
               }
-            }.height(58).padding({ left: 18, right: 18 }).enabled(!this.queueBatchBusy)
-          }.onDrop(() => this.finishQueueDrag(index))
+            }
+            .height(QUEUE_ROW_HEIGHT).padding({ left: 18, right: 18 }).enabled(!this.queueBatchBusy)
+            // 整行长按即可拖动：系统 drag 只能拖一小块预览，这里让整行跟着手指走。
+            .gesture(
+              GestureGroup(GestureMode.Sequence,
+                LongPressGesture({ repeat: false, duration: 240 })
+                  .onAction(() => this.beginQueueDrag(index, item)),
+                PanGesture({ direction: PanDirection.Vertical, distance: 1 })
+                  .onActionUpdate((event: GestureEvent) => {
+                    if (this.queueDragIndex !== index) { return }
+                    this.queueDragOffset = event.offsetY
+                  })
+                  .onActionEnd(() => this.endQueueDrag())
+                  .onActionCancel(() => this.endQueueDrag())
+              )
+            )
+            // 只是长按、没产生位移就抬手：Pan 不会回调，这里兜底复位。
+            .onTouch((event: TouchEvent) => {
+              if (event.type === TouchType.Up && this.queueDragIndex === index && this.queueDragOffset === 0) {
+                this.endQueueDrag()
+              }
+            })
+          }
+          // 拖动中的整行浮起来跟着手指走，目标行描一圈强调色。
+          .translate({ y: this.queueDragIndex === index ? this.queueDragOffset : 0 })
+          .zIndex(this.queueDragIndex === index ? 20 : 0)
+          .backgroundColor(this.queueDragIndex >= 0 && this.queueDropTarget() === index && this.queueDragIndex !== index
+            ? TC.surfaceInset() : 'rgba(0,0,0,0)')
+          .shadow({
+            radius: this.queueDragIndex === index ? 18 : 0,
+            color: this.queueDragIndex === index ? 'rgba(0,0,0,0.35)' : 'rgba(0,0,0,0)',
+            offsetY: this.queueDragIndex === index ? 6 : 0
+          })
         })
       }.layoutWeight(1).scrollBar(BarState.Off)
-        .onDrop(() => this.finishQueueDrag(this.playerStore.queue.length - 1))
+        // 浮起来的那一行会越出 List 边界，不能裁掉；拖动时也别让列表跟着滚。
+        .clip(false)
+        .enableScrollInteraction(this.queueDragIndex < 0)
       if (this.queueSelecting) {
         Row({ space: 12 }) {
           Button('移除').layoutWeight(1).backgroundColor(TC.accent()).fontColor(TC.textOnAccent()).onClick(() => this.queueBatch('remove'))

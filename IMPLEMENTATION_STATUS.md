@@ -297,3 +297,24 @@ to the same property in base type 'CustomComponent'.
 - 新增 `tools/check_component_members.cjs`：扫描全仓 `@State/@Prop/@Link/@StorageProp/...`
   成员，命中 32 个通用属性名即失败，顺带锁定这两个组件的改名。这类问题脚本转译发现不了，
   只有 DevEco 编译才报，所以必须静态拦。
+
+## 拖动交互改版：拼图 / 底部功能排序 / 播放队列
+
+三个地方统一用「长按 → 拖动 → 按位移算落点」的自定义手势，落点计算抽成
+`services/DragReorder.ets` 的 `dragDropIndex(from, offset, step, count)`（纯函数，脚本可测）。
+
+- **拼图（`components/CoverPuzzle.ets`）**：删掉点击选中 / 点击交换（`tapTile`、
+  `clickGuard` 一并移除），只剩长按拖动。拖动过程中把「将要落到的格子」描一圈强调色，
+  松手按碎片中心落点四舍五入换位；长按后没拖动直接抬手会收回浮起状态（`onTouch` 的 Up 兜底，
+  不能挂在 LongPress 的 `onActionEnd` 上——Sequence 里它可能提前触发把拖动打断）。
+- **底部功能自定义（`components/PlayerActionCustomizer.ets`）**：系统 `draggable` + `onDrop`
+  的预览只有一小块，而且 `onDrop` 命中不稳定，表现为「拖了没反应」。改成整卡跟手的
+  Sequence 手势，卡片按 `dragId`（不按 index）标识，避免 ForEach 换位后拿到旧下标；
+  松手按 `CARD_STEP = 60 + 8` 换算槽位，拖动时高亮目标槽位、禁止横向 Scroll 抢手势。
+- **播放队列（`pages/Play.ets`）**：同样从 onDrop 换成整行跟手，`translate` 挂在 ListItem 上，
+  行高 58 作为换算步长，`List.clip(false)` 让浮起的那一行不被裁掉，
+  `enableScrollInteraction(false)` 防止拖动时列表跟着滚；目标行高亮，松手才真正 `moveQueueItem`。
+- 菜单最底部的「播放页底部功能自定义」入口改为**半透明灰底 `rgba(118,118,128,0.58)` + 白字**，
+  去掉旋转 45° 的小尖角，不再使用强调色——它不常用，不该抢视线。
+
+回归：`tools/check_drag_reorder.cjs`（落点函数边界 + 三处手势/复位/整行跟手/入口配色）。
