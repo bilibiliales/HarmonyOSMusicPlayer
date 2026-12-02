@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SongMoreButton } from '../components/SongMoreButton'
 import { HeartLike } from '../components/HeartLike'
 import { SheetSkinFrame } from '../components/SheetSkin'
@@ -383,7 +384,7 @@ export struct PlaylistDetail {
     if (this.playlist.specialType === 'fm') {
       playerController.setQueueFiller((isActive: () => boolean) => PrivateFmService.refill(isActive))
     }
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private sharePlaylist(): void {

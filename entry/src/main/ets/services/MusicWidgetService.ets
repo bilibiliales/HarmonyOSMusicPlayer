@@ -4,7 +4,7 @@ import { formBindingData, formProvider } from '@kit.FormKit'
 import { http } from '@kit.NetworkKit'
 import { resizeImageUrl } from './ImageUrl'
 import { DesktopWidgetContent } from './DesktopWidgetContent'
-import { ListeningDay } from './ListeningFootprint'
+import { ListeningDay, ListeningPeriod } from './ListeningFootprint'
 import { ApiClient } from './ApiClient'
 import { FmRoamingApi, FmQuickScene } from './FmRoamingApi'
 
@@ -139,7 +139,8 @@ export class MusicWidgetService {
         const month = content.month || DesktopWidgetContent.emptyMonth()
         const week = content.week
         value.message = content.message
-        value.monthTitle = `${now.getFullYear()}/${String(now.getMonth() + 1).padStart(2, '0')}`
+        // 数据是哪个月就写哪个月：写死本地当月会出现「12 月的日历配 11 月的数据」
+        value.monthTitle = MusicWidgetService.monthTitleOf(month)
         value.monthMinutes = month.totalMinutes
         value.monthListenedDays = month.listenedDays
         value.monthDays = month.days.length
@@ -167,6 +168,14 @@ export class MusicWidgetService {
       } catch (_error) {}
     }
     return { data: formBindingData.createFormBindingData(value), file: file }
+  }
+
+  /** 卡片顶部的「2026/12」取自这份数据的实际月份，不用本地当前月。 */
+  private static monthTitleOf(month: ListeningPeriod): string {
+    const first = month.days.length > 0 ? month.days[0].key : ''
+    const match = /^(\d{4})-(\d{2})/.exec(first)
+    if (match) { return `${match[1]}/${match[2]}` }
+    return month.title || ''
   }
 
   private static fmTitle(mode: string, submode: string): string {

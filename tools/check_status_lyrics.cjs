@@ -1,4 +1,7 @@
 // node tools/check_status_lyrics.cjs <Harmony SDK typescript.js>
+//
+// 应用内状态栏歌词回归：不再创建系统悬浮窗、不再申请权限，
+// 只校验「算哪一行 → 写 AppStorage → 组件读」这条链路。
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -6,7 +9,6 @@ const vm = require('node:vm')
 const ts = require(process.argv[2])
 const base = path.resolve(__dirname, '../entry/src/main/ets')
 const appStorage = new Map()
-const localStorage = new Map()
 let tick
 function load(file, imports) {
   const source = fs.readFileSync(path.join(base, file + '.ets'), 'utf8')
@@ -15,7 +17,6 @@ function load(file, imports) {
   vm.runInNewContext(output, {
     module, exports: module.exports,
     AppStorage: { setOrCreate: (key, value) => appStorage.set(key, value), get: key => appStorage.get(key) },
-    LocalStorage: class { setOrCreate(key, value) { localStorage.set(key, value) } },
     setInterval(callback) { tick = callback; return 1 }, clearInterval() { tick = undefined },
     require(name) { if (!(name in imports)) throw new Error('Unexpected import ' + name); return imports[name] }
   }, { filename: file })
@@ -30,54 +31,34 @@ async function run() {
   assert.equal(statusLyricAt(lines, 1000, 'title'), 'one')
   assert.equal(statusLyricAt(lines, 2500, 'title'), 'two')
   assert.equal(statusLyricAt(lines, 4500, 'title'), '')
-  const invalid = Object.assign(new StatusLyricsConfig(), { fontSize: NaN, color: 'bad', opacity: -1, fontWeight: 2000 })
+  const invalid = Object.assign(new StatusLyricsConfig(), { fontSize: NaN, color: 'bad', opacity: -1, fontWeight: 2000, offsetY: 9999 })
   const normalized = StatusLyricsConfig.normalize(invalid)
   assert.equal(normalized.fontSize, 14)
   assert.equal(normalized.fontWeight, 900)
-  assert.equal(normalized.opacity, 0)
+  assert.equal(normalized.opacity, 0.2)
+  assert.equal(normalized.offsetY, 160, '应用内歌词的纵向微调有上限')
   assert.equal(normalized.color, '#FFFFFF')
 
-  let granted = false
-  let prompts = 0
-  let settingPrompts = 0
-  let failCreate = false
   const values = new Map()
-  const windows = []
   const pending = new Map()
-  const manager = {
-    checkAccessTokenSync: () => granted ? 0 : -1,
-    async requestPermissionsFromUser() { prompts++ },
-    async openPermissionOnSetting() { settingPrompts++ }, on() {}, off() {}
-  }
   const { StatusLyricsService: service } = load('services/StatusLyricsService', {
-    '@kit.AbilityKit': { abilityAccessCtrl: { createAtManager: () => manager, GrantStatus: { PERMISSION_GRANTED: 0 } },
-      bundleManager: { BundleFlag: { GET_BUNDLE_INFO_WITH_APPLICATION: 1 }, getBundleInfoForSelfSync: () => ({ appInfo: { accessTokenId: 7 } }) } },
+    '@kit.AbilityKit': { common: {} },
     '@kit.ArkData': { preferences: { async getPreferences() { return { async get(key, fallback) { return values.get(key) ?? fallback }, async put(key, value) { values.set(key, value) }, async flush() {} } } } },
-    '@kit.ArkUI': { display: { getDefaultDisplaySync: () => ({ width: 1080, height: 2400, densityPixels: 3 }), on() {}, off() {} },
-      window: { WindowType: { TYPE_FLOAT: 8 }, async createWindow() {
-        if (failCreate) throw new Error('profile denied')
-        const result = { destroyed: false, async loadContent(path) { this.path = path }, setWindowBackgroundColor(color) { this.color = color },
-          async setWindowFocusable(value) { this.focusable = value }, async setWindowTouchable(value) { this.touchable = value },
-          async setWindowLayoutFullScreen() {}, async resize(width, height) { this.width = width; this.height = height },
-          async moveWindowTo(x, y) { this.x = x; this.y = y }, async showWindow() { this.shown = true }, async destroyWindow() { this.destroyed = true } }
-        windows.push(result); return result
-      } } },
+    '@kit.ArkUI': { display: { getDefaultDisplaySync: () => ({ width: 1080, height: 2400, densityPixels: 3 }) } },
     '../models/statusLyrics': model,
     './SongMetadataCache': { SongMetadataCache: { lyrics(song) { return new Promise(resolve => pending.set(song.id, resolve)) }, lrc: value => value } }
   })
   const context = {}
   await service.init(context)
-  assert.equal(prompts, 0, 'Restoring settings must not request permission')
-  await assert.rejects(() => service.setEnabled(context, true), /未获得悬浮窗权限/)
-  assert.equal(prompts, 1)
-  assert.equal(settingPrompts, 1)
-  assert.equal(service.snapshot().enabled, false)
-  granted = true
+  assert.equal(appStorage.get('statusLyricText'), undefined, '启动恢复不能凭空显示歌词')
+  assert.equal(tick, undefined, '未开启时不启动计时器')
+
+  // 没有权限申请、没有悬浮窗，开启就是打开播放器顶部的那一条。
   await service.setEnabled(context, true)
-  assert.equal(windows[0].path, 'pages/StatusLyricOverlay')
-  assert.equal(windows[0].color, '#00000000')
-  assert.equal(windows[0].touchable, false)
-  assert.equal(windows[0].focusable, false)
+  assert.equal(service.snapshot().enabled, true)
+  assert.equal(appStorage.get('statusLyricsEnabled'), true)
+  assert.equal(typeof tick, 'function', '开启后开始刷新当前歌词行')
+
   const store = { currentSong: { id: 'first', name: 'first title' }, position: 2000 }
   service.bind(store)
   store.currentSong = { id: 'second', name: 'second title' }
@@ -86,32 +67,41 @@ async function run() {
   await flush()
   pending.get('first')('[00:00.00]stale line')
   await flush()
-  assert.equal(localStorage.get('lyricText'), 'new line', 'An old request cannot replace current lyrics')
+  assert.equal(appStorage.get('statusLyricText'), 'new line', 'An old request cannot replace current lyrics')
   store.position = 2500; tick()
-  assert.equal(localStorage.get('lyricText'), 'next line')
+  assert.equal(appStorage.get('statusLyricText'), 'next line')
+
+  const styled = service.snapshot()
+  styled.color = '#FFCC00'; styled.fontSize = 20; styled.opacity = 0.5; styled.width = 900
+  await service.setConfig(styled)
+  assert.equal(appStorage.get('statusLyricColor'), '#FFCC00')
+  assert.equal(appStorage.get('statusLyricFontSize'), 20)
+  assert.equal(appStorage.get('statusLyricOpacity'), 0.5)
+  assert.equal(appStorage.get('statusLyricWidth'), 900, '最大宽度按配置存下来，由组件自己钳')
+  assert.equal(service.snapshot().enabled, true, '改外观不能改开关')
+
   await service.setEnabled(context, false)
-  assert.equal(windows[0].destroyed, true)
-  assert.equal(tick, undefined)
+  assert.equal(tick, undefined, '关闭后停掉计时器')
+  assert.equal(appStorage.get('statusLyricText'), '')
   await service.setEnabled(context, true)
-  assert.equal(localStorage.get('lyricText'), 'second title', 'Reenabling invalidates the previous song request')
-  pending.get('second')('[00:00.00]reloaded')
-  await flush()
-  assert.equal(localStorage.get('lyricText'), 'reloaded')
-  const moved = service.snapshot()
-  moved.width = 8192; moved.offsetY = 65536
-  await service.setConfig(moved)
-  assert.equal(windows[1].width, 1080)
-  assert.equal(windows[1].y, 2376)
-  granted = false
-  await service.refreshPermission()
-  assert.equal(windows[1].destroyed, true)
-  assert.equal(service.snapshot().enabled, false)
-  assert.equal(tick, undefined)
-  assert.match(appStorage.get('statusLyricsError'), /权限已关闭/)
-  granted = true; failCreate = true
-  await assert.rejects(() => service.setEnabled(context, true), /profile denied/)
-  assert.equal(service.snapshot().enabled, false)
+  // 重新开启直接用已经取到的歌词行，不会重复请求
+  assert.equal(appStorage.get('statusLyricText'), 'next line', '重新开启立刻恢复当前行')
   await service.release()
-  console.log('Status lyrics passed: line/seek timing, permission denial, transparent click-through window, stale requests, disable/re-enable, geometry, revoked permission and failed creation cleanup.')
+  assert.equal(tick, undefined)
+  assert.equal(appStorage.get('statusLyricText'), '')
+
+  // 架构约束：不能再出现系统悬浮窗 / 该权限
+  const source = fs.readFileSync(path.join(base, 'services/StatusLyricsService.ets'), 'utf8')
+  // 注释里会提到旧方案，断言只看代码本身
+  const code = source.split('\n')
+    .filter((line) => !/^\s*(\*|\/\/|\/\*)/.test(line))
+    .join('\n')
+  assert.equal(/SYSTEM_FLOAT_WINDOW/.test(code), false, '不能声明 SYSTEM_FLOAT_WINDOW')
+  assert.equal(/createWindow|TYPE_FLOAT|window\.Window/.test(code), false, '不能创建系统悬浮窗')
+  const moduleJson = fs.readFileSync(path.resolve(__dirname, '../entry/src/main/module.json5'), 'utf8')
+  assert.equal(/SYSTEM_FLOAT_WINDOW/.test(moduleJson), false, 'module.json5 不能申请 SYSTEM_FLOAT_WINDOW')
+  const index = fs.readFileSync(path.join(base, 'pages/Index.ets'), 'utf8')
+  assert.equal(/StatusLyricBar/.test(index), true, '首页必须挂载应用内歌词条')
+  console.log('Status lyrics passed: in-app line selection, no permission prompt, no float window, stale requests, style publishing, disable/re-enable cleanup.')
 }
 run().catch(error => { console.error(error); process.exitCode = 1 })

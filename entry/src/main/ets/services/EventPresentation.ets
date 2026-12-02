@@ -24,7 +24,7 @@ export class EventPresentation {
   static copy(item: UserEventItem): UserEventItem {
     return {
       id: item.id, type: item.type, eventTime: item.eventTime, showTime: item.showTime,
-      json: item.json, user: item.user, pics: item.pics, actName: item.actName,
+      json: item.json, user: item.user, pics: item.pics, actName: item.actName, privacy: item.privacy,
       info: { commentCount: item.info.commentCount, likedCount: item.info.likedCount,
         shareCount: item.info.shareCount, liked: item.info.liked, threadId: item.info.threadId }
     }

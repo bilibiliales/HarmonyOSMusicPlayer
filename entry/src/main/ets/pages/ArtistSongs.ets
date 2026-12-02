@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SongMoreButton } from '../components/SongMoreButton'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import {
@@ -87,7 +88,7 @@ export struct ArtistSongsPage {
       return
     }
     await playerController.setQueue(list, index, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private shareParam(): SharePageParam {

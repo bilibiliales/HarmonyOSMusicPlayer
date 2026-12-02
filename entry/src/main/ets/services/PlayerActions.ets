@@ -12,6 +12,30 @@ export const PLAYER_ACTION_OPTIONS: PlayerActionOption[] = [
   { id: 'reload', title: '重新加载' }, { id: 'cover', title: '保存封面' }, { id: 'settings', title: '播放与显示设置' }
 ]
 
+/** 播放页底部工具栏与「底部功能自定义」共用同一套图标。 */
+export function playerActionIcon(id: string): Resource {
+  switch (id) {
+    case 'cast': return $r('sys.symbol.media_center')
+    case 'collect': return $r('sys.symbol.folder_badge_plus')
+    case 'download': return $r('sys.symbol.arrow_down_circle')
+    case 'wiki': return $r('sys.symbol.info_circle')
+    case 'album': case 'style': return $r('sys.symbol.opticaldisc')
+    case 'effects': return $r('sys.symbol.waveform')
+    case 'similar': return $r('sys.symbol.plus_circle')
+    case 'heart': return $r('sys.symbol.heart')
+    case 'timer': return $r('sys.symbol.clock')
+    case 'rate': return $r('sys.symbol.forward_end_fill')
+    case 'landscape': return $r('sys.symbol.arrow_up_left_and_arrow_down_right')
+    case 'lyrics': return $r('sys.symbol.textformat')
+    case 'share': return $r('sys.symbol.share')
+    case 'ringtone': return $r('sys.symbol.bell_fill')
+    case 'reload': return $r('sys.symbol.arrow_clockwise')
+    case 'cover': return $r('sys.symbol.arrow_down_circle')
+    case 'settings': return $r('sys.symbol.gearshape')
+    default: return $r('sys.symbol.plus_circle')
+  }
+}
+
 export class PlayerActions {
   static defaults(): string[] { return ['cast', 'collect', 'wiki', 'download'] }
   static normalize(value: string[]): string[] {

@@ -577,6 +577,11 @@ export class PlayerController {
       this.store?.currentSong.id === song.id && this.store?.currentSong.localUri === song.localUri
   }
 
+  /** 歌词缓存键：节目共用主轨 id 的情况要带上 programId，否则两期节目会串歌词。 */
+  private static lyricKeyOf(song: songItemType): string {
+    return song.id + (song.localUri || '') + (song.programId || '')
+  }
+
   private async writeMetadata(revision: number, song: songItemType, session: MediaSessionApi,
     metadata: SessionMetadata): Promise<void> {
     const job = this.metadataWrites.catch(() => {}).then(async () => {
@@ -618,16 +623,17 @@ export class PlayerController {
         album: song.album || '',
         duration: song.duration || this.store?.duration || 0,
         mediaImage: mediaImage,
-        lyric: this.lyricSongId === song.id + (song.localUri || '') ? this.systemLyric : '',
+        lyric: this.lyricSongId === PlayerController.lyricKeyOf(song) ? this.systemLyric : '',
         previousAssetId: this.store && this.store.queue.length > 1 ? 'previous' : undefined,
         nextAssetId: this.store && this.store.queue.length > 1 ? 'next' : undefined
       }
       await this.writeMetadata(revision, song, session, metadata)
-      if (!song.isDifm && !song.programId) {
+      // 节目（programId）现在也能取到歌词（/voice/lyric），锁屏歌词一并写入
+      if (!song.isDifm) {
         try {
           const response = await SongMetadataCache.lyrics(song)
           if (!this.metadataCurrent(revision, song, session)) { return }
-          this.lyricSongId = song.id + (song.localUri || '')
+          this.lyricSongId = PlayerController.lyricKeyOf(song)
           this.systemLyric = SongMetadataCache.lrc(response)
           metadata.lyric = this.systemLyric
           await this.writeMetadata(revision, song, session, metadata)

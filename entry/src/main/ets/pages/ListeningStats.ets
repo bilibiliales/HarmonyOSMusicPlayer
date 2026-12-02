@@ -37,11 +37,11 @@ export struct ListeningStatsPage {
   @State selectedDay: string = ''
   @State weekMessage: string = ''
   @State monthMessage: string = ''
-  /** 0 = 本周/本月（不传 endTime）；负数 = 往前翻了几个周期。周、月各自独立。 */
+  /** 0 = 本周/本月；负数 = 往前翻了几个周期。周、月各自独立。 */
   @State weekOffset: number = 0
   @State monthOffset: number = 0
   @State switching: boolean = false
-  /** 不带 endTime 请求返回的 endTime，作为所有翻页的唯一基准（毫秒）。 */
+  /** 接口返回的 endTime（本周 / 本月边界），作为翻页基准（毫秒）。 */
   @State weekBaseEnd: number = 0
   @State monthBaseEnd: number = 0
   /** 每次数据落到界面上自增：用来重建下面的整块内容，避免参数化 @Builder 复用到旧值。 */
@@ -57,8 +57,8 @@ export struct ListeningStatsPage {
   private baseEndFor(period: string): number { return period === 'week' ? this.weekBaseEnd : this.monthBaseEnd }
 
   /**
-   * 只用接口基准递减：offset=0 不传 endTime，offset<0 从「接口返回的本周/本月 endTime」往前推。
-   * 不按本地今天推算——接口的周/月切分和本地未必一致，自己算会和数据错位。
+   * offset=0 取「本周/本月」的边界（接口不带 endTime 只会回上一周期，必须显式带上）；
+   * offset<0 从基准往前递减，不按本地日期自己推算——接口的周/月切分和本地未必一致。
    */
   private endTimeFor(period: string, offset: number): number {
     return listeningPeriodEnd(period, this.baseEndFor(period), offset)
@@ -176,6 +176,21 @@ export struct ListeningStatsPage {
     this.dataRevision++
   }
 
+  /**
+   * 按 endTime 取该周期的数据：毫秒、秒各试一次，并且必须确实是这个周期。
+   * 返回 null 表示这个 endTime 拿不到可信的数据。
+   */
+  private async fetchPeriod(period: string, offset: number, endTime: number): Promise<ListenReportData | null> {
+    const attempts: boolean[] = [false, true]
+    for (const seconds of attempts) {
+      const response = await this.fetchReport(period, endTime, seconds)
+      if (response.code === 200 && response.data && this.matchesPeriod(period, offset, response.data)) {
+        return response.data
+      }
+    }
+    return null
+  }
+
   private async loadReport(period: string, offset: number): Promise<void> {
     const key = this.cacheKey(period, offset)
     if (this.reportCache.has(key)) {
@@ -187,31 +202,20 @@ export struct ListeningStatsPage {
       return
     }
     const endTime = this.endTimeFor(period, offset)
-    // 翻到历史周期却还没有基准（本周/本月还没回来）：不要发不带 endTime 的请求，
-    // 否则会把「本周」的数据当成历史周期显示。
+    // 翻到历史周期却还没有基准（本周/本月还没回来）：先别发请求，
+    // 否则可能拿「本周」的数据当成历史周期显示。
     if (offset !== 0 && endTime <= 0) {
       // 不写缓存：等基准到了再次点击就能正常请求
       this.applyReport(period, offset, null, '本周数据还没加载完成，稍后再试')
       return
     }
     try {
-      let response = await this.fetchReport(period, endTime, false)
-      let data = response.data
-      // 毫秒没拿到「该周期的」数据时退回秒级再试一次
-      if (endTime > 0 && (response.code !== 200 || !data || !this.matchesPeriod(period, offset, data))) {
-        const retry = await this.fetchReport(period, endTime, true)
-        if (retry.code === 200 && retry.data && this.matchesPeriod(period, offset, retry.data)) {
-          response = retry
-          data = retry.data
-        }
-      }
-      if (response.code !== 200 || !data) {
-        throw new Error(response.message || '暂无该周期的听歌足迹')
-      }
-      // 服务端忽略了 endTime、回的还是当前周期：宁可显示暂无，也不要张冠李戴
-      if (!this.matchesPeriod(period, offset, data)) {
-        throw new Error('该周期暂无听歌足迹')
-      }
+      let data = await this.fetchPeriod(period, offset, endTime)
+      // 当前周期先按「本周六 / 本月最后一天 0 点」取；有的代理只认「此刻」，
+      // 再拿当前时间试一次，两者都落在本周/本月内，取到哪份都用它。
+      if (!data && offset === 0) { data = await this.fetchPeriod(period, offset, Date.now()) }
+      // 服务端忽略了 endTime、回了别的周期：宁可显示暂无，也不要张冠李戴
+      if (!data) { throw new Error('该周期暂无听歌足迹') }
       if (offset === 0) { this.calibrateBase(period, data) }
       this.reportCache.set(key, data)
       this.applyReport(period, offset, data, '')

@@ -1,64 +1,53 @@
-import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit'
+import { common } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
-import { display, window } from '@kit.ArkUI'
+import { display } from '@kit.ArkUI'
 import { StatusLyricsConfig, StatusLyricLine, parseStatusLyrics, statusLyricAt } from '../models/statusLyrics'
 import { PlayerStore } from '../stores/PlayerStore'
 import { SongMetadataCache } from './SongMetadataCache'
 
-/** A separate system float window. The system desktop lyrics / AVSession are independent. */
+/**
+ * 应用内状态栏歌词。
+ *
+ * 之前用 `TYPE_FLOAT` 系统悬浮窗实现，需要 `ohos.permission.SYSTEM_FLOAT_WINDOW`，
+ * 该权限在 phone / tablet 上不可用（system_grant + system_basic，第三方签名拿不到），
+ * 所以改成纯应用内实现：
+ *  - 这里只负责算出「当前该显示哪一行」，把文字与外观写进 AppStorage；
+ *  - 真正的窗口是挂在 Index 顶部的 `StatusLyricBar` 组件，不申请任何权限，
+ *    也不会在切到桌面 / 其他应用后残留。
+ */
 export class StatusLyricsService {
-  private static readonly PERMISSION: Permissions = 'ohos.permission.SYSTEM_FLOAT_WINDOW'
   private static readonly STORE: string = 'status_lyrics_settings'
   private static context?: common.UIAbilityContext
   private static config: StatusLyricsConfig = new StatusLyricsConfig()
   private static store?: PlayerStore
-  private static floatingWindow?: window.Window
-  private static windowStorage: LocalStorage = new LocalStorage()
   private static initializing?: Promise<void>
-  private static creating?: Promise<void>
-  private static geometry: Promise<void> = Promise.resolve()
   private static saving: Promise<void> = Promise.resolve()
   private static timer: number = -1
-  private static generation: number = 0
-  private static lyricRequest: number = 0
   private static songKey: string = ''
   private static lines: StatusLyricLine[] = []
+  private static lyricRequest: number = 0
   private static currentText: string = ''
-  private static listening: boolean = false
-  private static accessManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager()
-  private static displayChanged = (_id: number): void => {
-    StatusLyricsService.applyGeometry().catch((error: Error) => StatusLyricsService.report(error.message))
-  }
-  private static permissionChanged = (_info: abilityAccessCtrl.PermissionStateChangeInfo): void => {
-    StatusLyricsService.refreshPermission().catch((error: Error) => StatusLyricsService.report(error.message))
-  }
 
   static snapshot(): StatusLyricsConfig { return StatusLyricsConfig.normalize(StatusLyricsService.config) }
 
   static async init(context: common.UIAbilityContext): Promise<void> {
     StatusLyricsService.context = context
     if (!StatusLyricsService.initializing) {
-      StatusLyricsService.initializing = StatusLyricsService.load(context, StatusLyricsService.generation)
+      StatusLyricsService.initializing = StatusLyricsService.load(context)
     }
     await StatusLyricsService.initializing
   }
 
-  private static async load(context: common.UIAbilityContext, generation: number): Promise<void> {
+  private static async load(context: common.UIAbilityContext): Promise<void> {
     try {
       const storage = await preferences.getPreferences(context, StatusLyricsService.STORE)
       const saved = await storage.get('config', '')
-      if (generation !== StatusLyricsService.generation || StatusLyricsService.context !== context) { return }
       if (typeof saved === 'string' && saved.length > 0) {
         try { StatusLyricsService.config = StatusLyricsConfig.normalize(JSON.parse(saved) as StatusLyricsConfig) } catch (_error) {}
       }
       StatusLyricsService.publishConfig()
-      if (!StatusLyricsService.listening) {
-        try { display.on('change', StatusLyricsService.displayChanged) } catch (_error) {}
-        try { StatusLyricsService.accessManager.on('selfPermissionStateChange', [StatusLyricsService.PERMISSION], StatusLyricsService.permissionChanged) } catch (_error) {}
-        StatusLyricsService.listening = true
-      }
-      // Restoring preferences must never open a permission prompt on app launch.
-      await StatusLyricsService.refreshPermission()
+      // 应用内歌词不需要任何权限，开启状态直接恢复显示即可。
+      if (StatusLyricsService.config.enabled) { StatusLyricsService.startTimer() }
     } catch (error) {
       StatusLyricsService.report(error instanceof Error ? error.message : '状态栏歌词设置读取失败')
     }
@@ -71,96 +60,59 @@ export class StatusLyricsService {
     StatusLyricsService.tick()
   }
 
-  static hasPermission(): boolean {
-    try {
-      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION)
-      return StatusLyricsService.accessManager.checkAccessTokenSync(info.appInfo.accessTokenId, StatusLyricsService.PERMISSION) === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED
-    } catch (_error) { return false }
-  }
-
-  static async setEnabled(context: common.UIAbilityContext, enabled: boolean): Promise<void> {
-    await StatusLyricsService.init(context)
-    if (!enabled) {
-      StatusLyricsService.config.enabled = false
-      StatusLyricsService.publishConfig()
-      await StatusLyricsService.destroyWindow()
-      await StatusLyricsService.persist()
-      return
-    }
-    if (!StatusLyricsService.hasPermission()) {
-      // Some devices treat this as a user permission; newer releases expose a manual settings entry.
-      try { await StatusLyricsService.accessManager.requestPermissionsFromUser(context, [StatusLyricsService.PERMISSION]) } catch (_error) {}
-      if (!StatusLyricsService.hasPermission()) {
-        try { await StatusLyricsService.accessManager.openPermissionOnSetting(context, StatusLyricsService.PERMISSION) } catch (_error) {}
-      }
-      if (!StatusLyricsService.hasPermission()) {
-        StatusLyricsService.config.enabled = false
-        StatusLyricsService.publishConfig()
-        throw new Error('未获得悬浮窗权限。请在系统设置的应用权限中允许悬浮窗；若系统不提供开关，需要为应用签名配置授予 SYSTEM_FLOAT_WINDOW 权限。')
-      }
-    }
-    StatusLyricsService.config.enabled = true
+  static async setEnabled(_context: common.UIAbilityContext, enabled: boolean): Promise<void> {
+    StatusLyricsService.config.enabled = enabled
     StatusLyricsService.publishConfig()
-    try {
-      await StatusLyricsService.ensureWindow()
-      await StatusLyricsService.persist()
-      StatusLyricsService.report('')
-    } catch (error) {
-      StatusLyricsService.config.enabled = false
-      StatusLyricsService.publishConfig()
-      await StatusLyricsService.destroyWindow()
-      await StatusLyricsService.persist()
-      const message = error instanceof Error ? error.message : '创建悬浮歌词窗口失败'
-      StatusLyricsService.report(message)
-      throw new Error(message)
+    StatusLyricsService.report('')
+    if (enabled) {
+      StatusLyricsService.startTimer()
+      StatusLyricsService.tick()
+    } else {
+      StatusLyricsService.stopTimer()
+      StatusLyricsService.showText('')
     }
+    await StatusLyricsService.persist()
   }
 
-  static async refreshPermission(): Promise<void> {
-    if (!StatusLyricsService.context || !StatusLyricsService.config.enabled) { return }
-    if (!StatusLyricsService.hasPermission()) {
-      StatusLyricsService.config.enabled = false
-      StatusLyricsService.publishConfig()
-      await StatusLyricsService.destroyWindow()
-      await StatusLyricsService.persist()
-      StatusLyricsService.report('悬浮窗权限已关闭，状态栏歌词已停止显示')
+  /** 回到前台时补一次刷新（定时器在后台会被系统挂起）。 */
+  static async refresh(): Promise<void> {
+    if (!StatusLyricsService.config.enabled) {
+      StatusLyricsService.stopTimer()
       return
     }
-    try { await StatusLyricsService.ensureWindow() } catch (error) {
-      StatusLyricsService.config.enabled = false
-      StatusLyricsService.publishConfig()
-      await StatusLyricsService.destroyWindow()
-      await StatusLyricsService.persist()
-      StatusLyricsService.report(error instanceof Error ? error.message : '悬浮歌词窗口不可用')
-    }
+    StatusLyricsService.startTimer()
+    StatusLyricsService.tick()
   }
 
   static async setConfig(value: StatusLyricsConfig): Promise<void> {
     const normalized = StatusLyricsConfig.normalize(value)
-    // Only setEnabled may request permission and change visibility.
+    // 只有 setEnabled 能改动开关，避免调外观时把歌词打开 / 关掉。
     normalized.enabled = StatusLyricsService.config.enabled
     StatusLyricsService.config = normalized
     StatusLyricsService.publishConfig()
     await StatusLyricsService.persist()
-    await StatusLyricsService.applyGeometry()
   }
 
+  /** 屏幕宽度（vp），设置页用来钳住歌词宽度上限。 */
   static screenWidth(): number {
-    try { const screen = display.getDefaultDisplaySync(); return screen.width / screen.densityPixels } catch (_error) { return 360 }
-  }
-
-  static screenHeight(): number {
-    try { const screen = display.getDefaultDisplaySync(); return screen.height / screen.densityPixels } catch (_error) { return 800 }
+    try {
+      const screen = display.getDefaultDisplaySync()
+      const width = screen.width / screen.densityPixels
+      return width > 0 ? width : 360
+    } catch (_error) { return 360 }
   }
 
   private static publishConfig(): void {
     const config = StatusLyricsService.config
     AppStorage.setOrCreate<boolean>('statusLyricsEnabled', config.enabled)
+    AppStorage.setOrCreate<string>('statusLyricColor', config.color)
+    AppStorage.setOrCreate<number>('statusLyricFontSize', config.fontSize)
+    AppStorage.setOrCreate<number>('statusLyricFontWeight', config.fontWeight)
+    AppStorage.setOrCreate<number>('statusLyricOpacity', config.opacity)
+    AppStorage.setOrCreate<number>('statusLyricWidth', config.width)
+    AppStorage.setOrCreate<number>('statusLyricOffsetX', config.offsetX)
+    AppStorage.setOrCreate<number>('statusLyricOffsetY', config.offsetY)
     AppStorage.setOrCreate<number>('statusLyricsVersion', (AppStorage.get<number>('statusLyricsVersion') ?? 0) + 1)
-    StatusLyricsService.windowStorage.setOrCreate<string>('lyricColor', config.color)
-    StatusLyricsService.windowStorage.setOrCreate<number>('lyricFontSize', config.fontSize)
-    StatusLyricsService.windowStorage.setOrCreate<number>('lyricFontWeight', config.fontWeight)
-    StatusLyricsService.windowStorage.setOrCreate<number>('lyricOpacity', config.opacity)
   }
 
   private static report(message: string): void { AppStorage.setOrCreate<string>('statusLyricsError', message) }
@@ -178,69 +130,17 @@ export class StatusLyricsService {
     await job
   }
 
-  private static async ensureWindow(): Promise<void> {
-    if (StatusLyricsService.floatingWindow) { StatusLyricsService.startTimer(); return }
-    if (!StatusLyricsService.context || !StatusLyricsService.config.enabled) { return }
-    if (!StatusLyricsService.creating) {
-      StatusLyricsService.creating = StatusLyricsService.create(StatusLyricsService.context, StatusLyricsService.generation)
-    }
-    const job = StatusLyricsService.creating
-    try { await job } finally { if (StatusLyricsService.creating === job) { StatusLyricsService.creating = undefined } }
-  }
-
-  private static async create(context: common.UIAbilityContext, generation: number): Promise<void> {
-    let created: window.Window | undefined
-    try {
-      created = await window.createWindow({ name: 'status_lyrics_overlay', windowType: window.WindowType.TYPE_FLOAT, ctx: context })
-      if (generation !== StatusLyricsService.generation || !StatusLyricsService.config.enabled) { await created.destroyWindow(); return }
-      StatusLyricsService.floatingWindow = created
-      StatusLyricsService.publishConfig()
-      StatusLyricsService.tick()
-      await created.loadContent('pages/StatusLyricOverlay', StatusLyricsService.windowStorage)
-      created.setWindowBackgroundColor('#00000000')
-      await created.setWindowFocusable(false)
-      await created.setWindowTouchable(false)
-      // Keep the float window out of the application's safe-area layout.
-      await created.setWindowLayoutFullScreen(true).catch(() => {})
-      await StatusLyricsService.applyGeometry()
-      if (generation !== StatusLyricsService.generation || !StatusLyricsService.config.enabled) {
-        await created.destroyWindow().catch(() => {})
-        if (StatusLyricsService.floatingWindow === created) { StatusLyricsService.floatingWindow = undefined }
-        return
-      }
-      await created.showWindow()
-      StatusLyricsService.startTimer()
-    } catch (error) {
-      if (created) { await created.destroyWindow().catch(() => {}) }
-      if (StatusLyricsService.floatingWindow === created) { StatusLyricsService.floatingWindow = undefined }
-      throw new Error('状态栏歌词悬浮窗创建失败：' + (error instanceof Error ? error.message : String(error)))
-    }
-  }
-
-  private static async applyGeometry(): Promise<void> {
-    const target = StatusLyricsService.floatingWindow
-    if (!target) { return }
-    const config = StatusLyricsService.snapshot()
-    const job = StatusLyricsService.geometry.catch(() => {}).then(async () => {
-      if (target !== StatusLyricsService.floatingWindow) { return }
-      const screen = display.getDefaultDisplaySync()
-      const density = screen.densityPixels > 0 ? screen.densityPixels : 1
-      const width = Math.max(1, Math.round(Math.min(config.width * density, screen.width)))
-      const height = Math.max(1, Math.round((config.fontSize * 1.6 + 4) * density))
-      // Large positive/negative offsets are accepted. Leave a small sliver visible so recovery remains possible.
-      const visible = Math.max(1, Math.round(8 * density))
-      const x = Math.round(Math.max(-width + visible, Math.min(screen.width - visible, (screen.width - width) / 2 + config.offsetX * density)))
-      const y = Math.round(Math.max(-height + visible, Math.min(screen.height - visible, config.offsetY * density)))
-      await target.resize(width, height)
-      await target.moveWindowTo(x, y)
-    })
-    StatusLyricsService.geometry = job
-    await job
-  }
-
   private static startTimer(): void {
     if (StatusLyricsService.timer >= 0 || !StatusLyricsService.config.enabled) { return }
-    StatusLyricsService.timer = setInterval(() => StatusLyricsService.tick(), 100)
+    // 一行歌词的停留时间远大于 200ms，没必要按帧刷新。
+    StatusLyricsService.timer = setInterval(() => StatusLyricsService.tick(), 200)
+  }
+
+  private static stopTimer(): void {
+    if (StatusLyricsService.timer >= 0) {
+      clearInterval(StatusLyricsService.timer)
+      StatusLyricsService.timer = -1
+    }
   }
 
   private static tick(): void {
@@ -249,11 +149,11 @@ export class StatusLyricsService {
       StatusLyricsService.lyricRequest++
       StatusLyricsService.songKey = ''
       StatusLyricsService.lines = []
-      StatusLyricsService.showText('暂无播放歌曲')
+      StatusLyricsService.showText('')
       return
     }
     const song = store.currentSong
-    const key = song.id + ':' + (song.localUri || '') + ':' + (song.localLrc || '') + ':' + (song.localYrc || '')
+    const key = song.id + ':' + (song.programId || '') + ':' + (song.localUri || '') + ':' + (song.localLrc || '') + ':' + (song.localYrc || '')
     if (key !== StatusLyricsService.songKey) {
       StatusLyricsService.songKey = key
       StatusLyricsService.lines = []
@@ -273,32 +173,17 @@ export class StatusLyricsService {
   private static showText(value: string): void {
     if (value === StatusLyricsService.currentText) { return }
     StatusLyricsService.currentText = value
-    StatusLyricsService.windowStorage.setOrCreate<string>('lyricText', value)
-  }
-
-  private static async destroyWindow(): Promise<void> {
-    StatusLyricsService.generation++
-    StatusLyricsService.lyricRequest++
-    StatusLyricsService.songKey = ''
-    StatusLyricsService.lines = []
-    if (StatusLyricsService.timer >= 0) { clearInterval(StatusLyricsService.timer); StatusLyricsService.timer = -1 }
-    const target = StatusLyricsService.floatingWindow
-    StatusLyricsService.floatingWindow = undefined
-    if (target) { await target.destroyWindow().catch(() => {}) }
+    AppStorage.setOrCreate<string>('statusLyricText', value)
   }
 
   static async release(): Promise<void> {
-    await StatusLyricsService.destroyWindow()
-    if (StatusLyricsService.listening) {
-      try { display.off('change', StatusLyricsService.displayChanged) } catch (_error) {}
-      try { StatusLyricsService.accessManager.off('selfPermissionStateChange', [StatusLyricsService.PERMISSION], StatusLyricsService.permissionChanged) } catch (_error) {}
-    }
-    StatusLyricsService.listening = false
+    StatusLyricsService.stopTimer()
     StatusLyricsService.store = undefined
     StatusLyricsService.context = undefined
     StatusLyricsService.initializing = undefined
     StatusLyricsService.songKey = ''
     StatusLyricsService.lines = []
     StatusLyricsService.currentText = ''
+    AppStorage.setOrCreate<string>('statusLyricText', '')
   }
 }

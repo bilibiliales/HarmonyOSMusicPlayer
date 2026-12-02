@@ -1216,7 +1216,7 @@ export struct DecorationEditorPage {
             .layoutWeight(1)
           SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(13).fontColor([this.stageSmallIcon()])
             .layoutWeight(1)
-          SymbolGlyph($r('sys.symbol.arrow_right_up_and_square')).fontSize(13).fontColor([this.stageSmallIcon()])
+          SymbolGlyph($r('sys.symbol.share')).fontSize(13).fontColor([this.stageSmallIcon()])
             .layoutWeight(1)
           SymbolGlyph($r('sys.symbol.info_circle')).fontSize(13).fontColor([this.stageSmallIcon()])
             .layoutWeight(1)

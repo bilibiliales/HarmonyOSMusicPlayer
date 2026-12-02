@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SongMoreButton } from '../components/SongMoreButton'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { AuthStore } from '../stores/AuthStore'
@@ -60,7 +61,7 @@ export struct RecentPlaybackPage {
   private async play(index: number): Promise<void> {
     if (!this.authStore.loggedIn || this.owner !== this.authStore.userId || !this.songs.length) { return }
     await playerController.setQueue(this.songs, index, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   private open(item: RecentEntry): void {

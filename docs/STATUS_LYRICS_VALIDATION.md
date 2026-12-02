@@ -1,15 +1,39 @@
-# 状态栏悬浮歌词验证
+# 状态栏歌词（应用内）验证
 
-状态栏歌词使用独立 `TYPE_FLOAT` 系统窗口，歌词从 `SongMetadataCache` 的缓存/线上/本地 LRC 或 YRC 读取，依据 `PlayerStore.position` 每 100 毫秒选择当前行。页面退出不影响歌词显示。浮窗透明、不获取焦点、不接收触摸；设置关闭、权限撤销和 Ability 销毁时销毁窗口。
+## 实现
 
-本地 API 24 SDK 的 `@ohos.window.d.ts` 明确要求 `ohos.permission.SYSTEM_FLOAT_WINDOW`。该 SDK 的 `toolchains/lib/PermissionDefinitions.json` 将其列为 `system_grant`、`system_basic` 且 `provisionEnable=true`；普通第三方签名不保证获得权限。实现仅在用户开启时尝试用户授权和权限设置接口，随后再次检查 token，权限不足或创建失败均保持关闭并显示原因，启动恢复不会弹出权限请求。发布签名和真机可用性必须实际核对，不能用模拟器编译通过替代授权验证。
+`ohos.permission.SYSTEM_FLOAT_WINDOW` 在 phone / tablet 上不可用（`system_grant` + `system_basic`，
+第三方签名拿不到），因此状态栏歌词不再创建 `TYPE_FLOAT` 系统悬浮窗，`module.json5` 也不再申请该权限。
 
-真机检查：
+现在是一条纯应用内的浮条：
 
-1. 首次开启授权，拒绝时开关仍关闭；允许且签名具备权限时出现透明歌词浮窗。
-2. 回到桌面和其他应用，播放、暂停、拖动进度、连续切歌与本地歌曲均同步正确行；快速切歌时旧歌词请求不能覆盖当前歌。
-3. 改颜色、宽度、字号 6–128 vp、粗细 100–900、不透明度 0–100%，关闭再开启及进程重启后保留配置。
-4. 设置顶部/底部、正负偏移与手动输入大数值，横竖屏和折叠屏变化后重新布局。坐标允许远离顶端但至少保留 8 vp 边缘；系统有权限制状态栏、锁屏、隐私页面的覆盖区域。
-5. 点击浮窗背后的按钮仍能响应，输入焦点不被抢走；在系统撤销权限后浮窗立即消失，退出应用后无残留窗口或定时器。
+- `services/StatusLyricsService.ets` 只负责算「当前该显示哪一行」——歌词来自 `SongMetadataCache`
+  的缓存 / 线上 / 本地 LRC、YRC，按 `PlayerStore.position` 每 200 ms 选取当前行，
+  文字与外观写进 `AppStorage`（`statusLyricText` / `statusLyricColor` / …）。
+- `components/StatusLyricBar.ets` 是真正的窗口：挂在首页 `Index` 的 Stack 里，
+  贴在状态栏下方、水平居中，胶囊底 + 毛玻璃 + 单行省略；`HitTestMode.Transparent`
+  保证它不抢下面标题栏的点击。进入详情页后由 `NavDestination` 自然盖住，
+  切到桌面或其他应用时随应用一起不可见，不会残留任何窗口。
+- 外观设置仍走 `pages/StatusLyricsSettings.ets`：颜色、字号、粗细、不透明度、
+  最大宽度、水平偏移、向下微调；`StatusLyricsConfig.width` 是「最大宽度」，
+  浮条按文字长度自适应，超过才省略。
 
-自动回归 `tools/check_status_lyrics.cjs` 覆盖时间戳行选择、权限拒绝、窗口透明与点击穿透、旧请求淘汰、禁用重新开启和撤销权限资源清理。
+## 真机检查
+
+1. 开启后首页顶部出现歌词条，播放 / 暂停 / 拖动进度 / 连续切歌都同步到正确的行；
+   快速切歌时旧歌词请求不能覆盖当前歌。
+2. 歌词条不遮挡点击：它下方的标题栏按钮仍可正常响应；进入任意详情页后歌词条不重复出现。
+3. 改颜色、字号 10–40 vp、粗细、不透明度 20–100%、最大宽度、水平 / 纵向偏移后立即生效，
+   关闭再开启、进程重启后保留。
+4. 关闭开关后立刻消失；没有播放歌曲时整条隐藏，不显示占位文字。
+5. 全程不弹任何权限申请，`module.json5` 中不再出现 `SYSTEM_FLOAT_WINDOW`。
+
+## 自动回归
+
+`node tools/check_status_lyrics.cjs <Harmony SDK typescript.js>` 覆盖：
+
+- 时间戳行选择与 seek；
+- 开启不申请权限、不创建系统窗口（源码层断言没有 `createWindow` / `TYPE_FLOAT` / `SYSTEM_FLOAT_WINDOW`）；
+- 旧请求淘汰；
+- 外观写入 AppStorage 且不会改动开关；
+- 关闭停表并清空文字、重新开启重新取词。

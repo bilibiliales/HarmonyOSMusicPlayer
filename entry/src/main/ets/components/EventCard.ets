@@ -14,6 +14,8 @@ import { EventImages } from './EventImages'
 import { ResourceComments } from './ResourceComments'
 import { CommentResource } from '../models/CommentResource'
 import { TC } from '../services/ThemeColors'
+import { EventPrivacy } from '../services/EventPrivacy'
+import { EventPrivacySheet } from './EventPrivacySheet'
 
 @Component
 export struct EventCard {
@@ -27,6 +29,8 @@ export struct EventCard {
   @State deleting: boolean = false
   onChanged: (item: UserEventItem, deleted: boolean) => void = () => {}
   @State commentsVisible: boolean = false
+  @State privacyVisible: boolean = false
+  @State privacyBusy: boolean = false
 
   private open(item: UserEventItem = this.item, comments: boolean = false): void {
     const param: EventDetailPageParam = { event: item, openComments: comments,
@@ -142,9 +146,33 @@ export struct EventCard {
   private moreOptions(): MenuElement[] {
     const options: MenuElement[] = [{ value: '分享', action: () => this.sharing = true }]
     if (this.owned()) {
+      options.push({ value: '修改可见范围', action: () => this.privacyVisible = true })
       options.push({ value: '删除', action: () => this.confirmDelete() })
     }
     return options
+  }
+
+  /** 只有本人动态能改可见范围；成功后回写列表，失败保持原值。 */
+  private async changePrivacy(privacy: number): Promise<void> {
+    if (this.privacyBusy) { return }
+    if (privacy === (this.item.privacy || 0)) {
+      this.privacyVisible = false
+      return
+    }
+    this.privacyBusy = true
+    try {
+      await EventPrivacy.set(this.item.id, privacy)
+      const updated = EventPresentation.copy(this.item)
+      updated.privacy = privacy
+      this.item = updated
+      this.onChanged(this.item, false)
+      this.privacyVisible = false
+      BubbleTip.show(this.getUIContext(), `已改为「${EventPrivacy.label(privacy)}」可见`)
+    } catch (error) {
+      BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '可见范围修改失败')
+    } finally {
+      this.privacyBusy = false
+    }
   }
 
   private confirmDelete(): void {
@@ -182,6 +210,15 @@ export struct EventCard {
   }
 
   @Builder
+  private skin_Privacy() {
+    SheetSkinFrame() {
+      EventPrivacySheet({ current: this.item.privacy || 0, busy: this.privacyBusy,
+        onPick: (privacy: number) => this.changePrivacy(privacy),
+        onClose: () => this.privacyVisible = false })
+    }
+  }
+
+  @Builder
   private Comments() {
     ResourceComments({ resource: this.commentResource(), onClose: () => this.commentsVisible = false,
       onCountChange: (total: number) => {
@@ -203,10 +240,23 @@ export struct EventCard {
         }.width(46).height(46).onClick(() => this.openUser(this.item.user.userId))
         Column({ space: 4 }) {
           Text(this.item.user.nickname).fontSize(14).fontWeight(FontWeight.Medium).fontColor(TC.textPrimary()).maxLines(1)
-          Text(EventPresentation.time(this.item.showTime || this.item.eventTime || 0)).fontSize(10).fontColor(TC.textQuaternary())
+          Row({ space: 6 }) {
+            Text(EventPresentation.time(this.item.showTime || this.item.eventTime || 0)).fontSize(10)
+              .fontColor(TC.textQuaternary())
+            if ((this.item.privacy || 0) !== EventPrivacy.PUBLIC) {
+              Text(EventPrivacy.label(this.item.privacy || 0)).fontSize(9)
+                .fontColor(TC.accentSoft())
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .backgroundColor(TC.accentContainer()).borderRadius(8)
+            }
+          }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start).onClick(() => this.open())
         SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(20).fontColor([TC.textSecondary()]).padding(8)
           .accessibilityText('更多').enabled(!this.deleting).bindMenu(this.moreOptions())
+          .bindSheet(this.privacyVisible, this.skin_Privacy(), {
+            height: 430, backgroundColor: TC.sheetBackground(), showClose: false, dragBar: true,
+            onDisappear: () => this.privacyVisible = false
+          })
       }.width('100%')
       Text(EventPresentation.content(this.item)).width('100%').fontSize(13).lineHeight(20).fontColor(TC.textBody())
         .onClick(() => this.open())
@@ -217,7 +267,7 @@ export struct EventCard {
       if (EventPresentation.resource(this.item).title) { this.ResourceCard(EventPresentation.resource(this.item)) }
       Row({ space: 24 }) {
         Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.arrow_right_up_and_square')).fontSize(16).fontColor([TC.textTertiary()])
+          SymbolGlyph($r('sys.symbol.share')).fontSize(16).fontColor([TC.textTertiary()])
           Text(String(this.item.info.shareCount || 0)).fontSize(10).fontColor(TC.textTertiary())
         }.onClick(() => this.sharing = true)
         Row({ space: 4 }) {

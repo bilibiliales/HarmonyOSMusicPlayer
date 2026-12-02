@@ -7,7 +7,7 @@ import { ListenDataResponse, ListenReportResponse, LikeListResponse, ApiParam, m
 import { PersonalFmResponse } from '../models/home'
 import { songItemType } from '../models/music'
 import { VipSignInfo } from '../models/vipSign'
-import { buildListeningPeriod, ListeningDay, ListeningPeriod, listeningDateKey } from './ListeningFootprint'
+import { buildListeningPeriod, ListeningDay, ListeningPeriod, listeningCurrentPeriodEnd, listeningDateKey } from './ListeningFootprint'
 import { FmRoamingApi, FmQuickScene } from './FmRoamingApi'
 
 export class CalendarWidgetContent {
@@ -225,21 +225,30 @@ export class DesktopWidgetContent {
         DesktopWidgetContent.save(context, DesktopWidgetContent.FOOTPRINT_FILE, value)
         return
       }
+      // 不带 endTime 接口只回上一个完整周期（卡片会显示上周/上月），
+      // 这里显式带上本周 / 本月的边界，哪怕这一周还没过完。
+      const now = new Date()
       const reports = await Promise.allSettled([
-        ApiClient.get<ListenReportResponse>('/listen/data/report', [{ key: 'type', value: 'month' }]),
-        ApiClient.get<ListenReportResponse>('/listen/data/report', [{ key: 'type', value: 'week' }]),
+        DesktopWidgetContent.report('month', listeningCurrentPeriodEnd('month', now)),
+        DesktopWidgetContent.report('week', listeningCurrentPeriodEnd('week', now)),
         ApiClient.get<ListenDataResponse>('/listen/data/total')
       ])
       const month = reports[0]
       const week = reports[1]
       const total = reports[2]
+      // 接口明确回了 200 但没有数据，说明这个周期确实没听歌——要清掉缓存，
+      // 否则卡片会一直挂着上一个周期（上周/上月）的旧数据。
       if (month.status === 'fulfilled') {
         const response = month.value as ListenReportResponse
-        if (response.code === 200 && response.data) { value.month = buildListeningPeriod(response.data, true) }
+        if (response.code === 200) {
+          value.month = response.data ? buildListeningPeriod(response.data, true) : undefined
+        }
       }
       if (week.status === 'fulfilled') {
         const response = week.value as ListenReportResponse
-        if (response.code === 200 && response.data) { value.week = buildListeningPeriod(response.data, false) }
+        if (response.code === 200) {
+          value.week = response.data ? buildListeningPeriod(response.data, false) : undefined
+        }
       }
       if (total.status === 'fulfilled') {
         const response = total.value as ListenDataResponse
@@ -256,6 +265,23 @@ export class DesktopWidgetContent {
       value.fetchedAt = Date.now()
       DesktopWidgetContent.save(context, DesktopWidgetContent.FOOTPRINT_FILE, value)
     }
+  }
+
+  /** 取某个周期的听歌报告：毫秒拿不到再退回秒级（有的代理只认秒）。 */
+  private static async fetchReport(period: string, endTime: number): Promise<ListenReportResponse> {
+    const params: ApiParam[] = [{ key: 'type', value: period }, { key: 'endTime', value: endTime.toString() }]
+    const response = await ApiClient.get<ListenReportResponse>('/listen/data/report', params)
+    if (response.code === 200 && response.data) { return response }
+    return await ApiClient.get<ListenReportResponse>('/listen/data/report', [
+      { key: 'type', value: period }, { key: 'endTime', value: Math.floor(endTime / 1000).toString() }
+    ])
+  }
+
+  /** 当前周期：先用本周六 / 本月最后一天 0 点，取不到再用「此刻」（有的代理只认当前时间）。 */
+  private static async report(period: string, endTime: number): Promise<ListenReportResponse> {
+    const response = await DesktopWidgetContent.fetchReport(period, endTime)
+    if (response.code === 200 && response.data) { return response }
+    return await DesktopWidgetContent.fetchReport(period, Date.now())
   }
 
   /** 无数据也画出当前月份；reported=false，不制造收听记录。 */

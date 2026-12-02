@@ -5,7 +5,17 @@ import { AudioEffectService } from '../services/AudioEffectService'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { BubbleTip } from '../services/BubbleTip'
 import { TC } from '../services/ThemeColors'
+import { Responsive } from '../services/Responsive'
 
+const EFFECT_CARD_HEIGHT: number = 78
+const EFFECT_CARD_GAP: number = 10
+
+/**
+ * 音效中心。
+ *
+ * 版式和漫游模式选择同一套原则：预设做成紧凑网格，按宽度自适应列数，
+ * 分类换成可换行的胶囊，平板上一屏能看到更多音效，不用一条条往下翻。
+ */
 @Component
 export struct AudioEffectsPage {
   @Consume('pageStack') pageStack: NavPathStack
@@ -21,6 +31,7 @@ export struct AudioEffectsPage {
   @State name: string = ''
   @State busy: boolean = false
   @State dirty: boolean = false
+  @State columns: number = 2
   private categories: string[] = ['均衡器', '声场', '环境效果', '空间渲染', '声音处理', '人声美化', '纯人声变声', '通用变声', '自定义']
 
   async aboutToAppear(): Promise<void> {
@@ -102,6 +113,69 @@ export struct AudioEffectsPage {
     finally { this.busy = false }
   }
 
+  // ---------------------------------------------------------------- 网格布局
+
+  private presets(): AudioEffectPreset[] {
+    return AudioEffectService.catalog().filter((item: AudioEffectPreset) => item.category === this.category)
+  }
+
+  private updateColumns(width: number): void {
+    const next = Responsive.columns(width, 2, 3, 5)
+    if (next !== this.columns) { this.columns = next }
+  }
+
+  private template(): string { return Responsive.waterFlowColumns(this.columns) }
+
+  private gridHeight(): number {
+    const rows = Math.max(1, Math.ceil(this.presets().length / this.columns))
+    return rows * EFFECT_CARD_HEIGHT + (rows - 1) * EFFECT_CARD_GAP
+  }
+
+  private status(item: AudioEffectPreset): string {
+    if (!this.supported.includes(item.config.nodeType)) { return '当前设备不可用' }
+    return this.state.selectedId === item.id ? '当前选用' : '点击选用'
+  }
+
+  @Builder
+  private PresetCard(item: AudioEffectPreset) {
+    Column({ space: 4 }) {
+      Row() {
+        SymbolGlyph($r('sys.symbol.waveform')).fontSize(19)
+          .fontColor([this.state.selectedId === item.id ? TC.accent() : TC.textSecondary()])
+        Blank()
+        if (item.id.startsWith('custom-')) {
+          SymbolGlyph($r('sys.symbol.trash')).fontSize(15).fontColor([TC.textTertiary()])
+            .onClick(() => this.remove(item.id))
+        } else if (this.state.selectedId === item.id) {
+          SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(15).fontColor([TC.accent()])
+        }
+      }.width('100%')
+      Text(item.title).fontSize(12).fontWeight(FontWeight.Medium).fontColor(TC.textPrimary())
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+      Text(this.status(item)).fontSize(9).fontColor(TC.textSecondary())
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+    }
+    .width('100%').height(EFFECT_CARD_HEIGHT).padding({ left: 11, right: 11, top: 9, bottom: 9 })
+    .alignItems(HorizontalAlign.Start)
+    .borderRadius(14)
+    .backgroundColor(this.state.selectedId === item.id ? TC.accentContainer() : TC.surfaceCard())
+    .enabled(!this.busy)
+    .opacity(this.supported.includes(item.config.nodeType) ? 1 : 0.5)
+    .onClick(() => { if (this.supported.includes(item.config.nodeType)) { this.select(item.id) } })
+  }
+
+  @Builder
+  private CategoryChip(category: string) {
+    Text(category).fontSize(12)
+      .fontColor(this.category === category ? TC.textOnAccent() : TC.textSecondary())
+      .fontWeight(this.category === category ? FontWeight.Medium : FontWeight.Normal)
+      .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+      .backgroundColor(this.category === category ? TC.accent() : TC.chipBackground())
+      .borderRadius(14)
+      .margin({ right: 8, bottom: 8 })
+      .onClick(() => this.category = category)
+  }
+
   @Builder
   private NumberEditor(title: string, key: string, value: number, min: number, max: number, step: number, unit: string = '', immediate: boolean = false) {
     Column({ space: 3 }) {
@@ -129,9 +203,9 @@ export struct AudioEffectsPage {
           Column({ space: 5 }) {
             Text((this.draft.gains[index] > 0 ? '+' : '') + this.draft.gains[index]).fontSize(10).fontColor(TC.accent())
             Slider({ value: this.draft.gains[index], min: -12, max: 12, step: 1, direction: Axis.Vertical, reverse: true })
-              .width(26).height(180).selectedColor(TC.accent()).trackColor(TC.divider()).blockSize({ width: 17, height: 17 })
+              .width(24).height(160).selectedColor(TC.accent()).trackColor(TC.divider()).blockSize({ width: 16, height: 16 })
               .onChange((value: number) => this.setBand(index, value))
-            Text(band).fontSize(10).fontColor(TC.textSecondary())
+            Text(band).fontSize(9).fontColor(TC.textSecondary())
           }.layoutWeight(1)
         }, (band: string) => band)
       }.width('100%')
@@ -145,15 +219,15 @@ export struct AudioEffectsPage {
     Column({ space: 14 }) {
       if (this.draft.nodeType === 201) { this.Equalizer() }
       else if (this.draft.nodeType === 204) {
-        Text('音源分离').fontSize(18).fontWeight(FontWeight.Medium).fontColor(TC.textPrimary()).width('100%')
+        Text('音源分离').fontSize(17).fontWeight(FontWeight.Medium).fontColor(TC.textPrimary()).width('100%')
         this.NumberEditor('人声比例', 'vocalMix', this.draft.vocalMix, 0, 1, 0.01, '%', true)
         Row() { Text('纯伴奏').fontSize(12).fontColor(TC.textSecondary()); Blank(); Text('纯人声').fontSize(12).fontColor(TC.textSecondary()) }.width('100%')
       } else if (this.draft.nodeType === 207) {
-        Text('音频混音').fontSize(18).fontColor(TC.textPrimary()).width('100%')
-        Text(this.state.mixName || '默认使用延迟叠加效果，也可选择另一段音频').fontSize(13).fontColor(TC.textSecondary()).width('100%').maxLines(2)
+        Text('音频混音').fontSize(17).fontColor(TC.textPrimary()).width('100%')
+        Text(this.state.mixName || '默认使用延迟叠加效果，也可选择另一段音频').fontSize(12).fontColor(TC.textSecondary()).width('100%').maxLines(2)
         Row({ space: 10 }) {
-          Button('选择混音音频').fontSize(13).backgroundColor(TC.accent()).onClick(() => this.chooseMix())
-          if (this.state.mixPath) { Button('移除').fontSize(13).onClick(() => AudioEffectService.clearMixSource().catch((error: Error) => this.tip(error))) }
+          Button('选择混音音频').fontSize(12).height(34).backgroundColor(TC.accent()).onClick(() => this.chooseMix())
+          if (this.state.mixPath) { Button('移除').fontSize(12).height(34).onClick(() => AudioEffectService.clearMixSource().catch((error: Error) => this.tip(error))) }
         }
         this.NumberEditor('原曲比例', 'vocalMix', this.draft.vocalMix, 0, 1, 0.01, '%', true)
       } else if (this.draft.nodeType === 208) {
@@ -165,86 +239,92 @@ export struct AudioEffectsPage {
         if (this.draft.variant === 1) {
           this.NumberEditor('环绕周期', 'rotationTime', this.draft.rotationTime, 2, 40, 1, ' 秒')
           Row({ space: 10 }) {
-            Button('顺时针').backgroundColor(this.draft.direction === 1 ? TC.accent() : TC.surfaceRaised()).onClick(() => this.setNumber('direction', 1))
-            Button('逆时针').backgroundColor(this.draft.direction === 0 ? TC.accent() : TC.surfaceRaised()).onClick(() => this.setNumber('direction', 0))
+            Button('顺时针').fontSize(12).height(34).backgroundColor(this.draft.direction === 1 ? TC.accent() : TC.surfaceRaised()).onClick(() => this.setNumber('direction', 1))
+            Button('逆时针').fontSize(12).height(34).backgroundColor(this.draft.direction === 0 ? TC.accent() : TC.surfaceRaised()).onClick(() => this.setNumber('direction', 0))
           }
         } else if (this.draft.variant === 2) {
           this.NumberEditor('扩展半径', 'radius', this.draft.radius, 1, 5, 0.1, ' m')
           this.NumberEditor('扩展角度', 'angle', this.draft.angle, 1, 359, 1, '°')
         }
       } else if (this.draft.nodeType === 209) {
-        Text('原始人声').fontSize(15).fontColor(TC.textPrimary()).width('100%')
+        Text('原始人声').fontSize(14).fontColor(TC.textPrimary()).width('100%')
         Row({ space: 10 }) {
-          Button('女声').backgroundColor(this.draft.gender === 1 ? TC.accent() : TC.surfaceRaised()).onClick(() => this.setNumber('gender', 1))
-          Button('男声').backgroundColor(this.draft.gender === 2 ? TC.accent() : TC.surfaceRaised()).onClick(() => this.setNumber('gender', 2))
+          Button('女声').fontSize(12).height(34).backgroundColor(this.draft.gender === 1 ? TC.accent() : TC.surfaceRaised()).onClick(() => this.setNumber('gender', 1))
+          Button('男声').fontSize(12).height(34).backgroundColor(this.draft.gender === 2 ? TC.accent() : TC.surfaceRaised()).onClick(() => this.setNumber('gender', 2))
         }
         this.NumberEditor('自定义音高', 'voicePitch', this.draft.voicePitch === 0 ? 1 : this.draft.voicePitch, 0.3, 3, 0.1, '×')
-        Button(this.draft.voicePitch === 0 ? '已使用自动音高' : '恢复自动音高').fontSize(13).onClick(() => this.setNumber('voicePitch', 0))
+        Button(this.draft.voicePitch === 0 ? '已使用自动音高' : '恢复自动音高').fontSize(12).height(34).onClick(() => this.setNumber('voicePitch', 0))
       } else if (this.draft.nodeType === 211) {
         this.NumberEditor('节奏', 'tempo', this.draft.tempo, 0.5, 10, 0.1, '×')
         this.NumberEditor('音高', 'pitch', this.draft.pitch, 0.1, 5, 0.1, '×')
       }
       if (this.dirty) {
-        Button('应用调整').width('100%').backgroundColor(TC.accent()).enabled(!this.busy).onClick(() => this.apply())
+        Button('应用调整').width('100%').height(38).fontSize(13).backgroundColor(TC.accent()).enabled(!this.busy).onClick(() => this.apply())
       }
-      TextInput({ text: this.name, placeholder: '为自定义音效取个名字' }).fontSize(14).fontColor(TC.textPrimary())
-        .backgroundColor(TC.surfaceRaised()).maxLength(40).onChange((value: string) => this.name = value)
-      Row({ space: 10 }) {
-        Button('保存为新音效').fontSize(13).backgroundColor(TC.accent()).enabled(!this.busy).onClick(() => this.saveCustom(false))
+      Row({ space: 8 }) {
+        TextInput({ text: this.name, placeholder: '为自定义音效取个名字' }).layoutWeight(1).height(38).fontSize(13).fontColor(TC.textPrimary())
+          .backgroundColor(TC.surfaceInset()).maxLength(40).onChange((value: string) => this.name = value)
+        Button('保存').fontSize(12).height(38).backgroundColor(TC.accent()).enabled(!this.busy).onClick(() => this.saveCustom(false))
         if (this.state.selectedId.startsWith('custom-')) {
-          Button('更新当前音效').fontSize(13).enabled(!this.busy).onClick(() => this.saveCustom(true))
+          Button('更新').fontSize(12).height(38).enabled(!this.busy).onClick(() => this.saveCustom(true))
         }
-      }
-    }.width('100%').padding(18).backgroundColor(TC.surfaceCard()).borderRadius(18)
+      }.width('100%')
+    }.width('100%').padding(16).backgroundColor(TC.surfaceCard()).borderRadius(18)
   }
 
   build() {
     NavDestination() {
       Stack() {
         SkinBackdrop()
-        Column({ space: 12 }) {
-          Row({ space: 14 }) {
-            SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(24).fontColor([TC.textPrimary()]).onClick(() => this.pageStack.pop())
-            Text('音效中心').fontSize(21).fontWeight(FontWeight.Bold).fontColor(TC.textPrimary()).layoutWeight(1)
+        Column({ space: 10 }) {
+          Row({ space: 12 }) {
+            SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(24).fontColor([TC.textPrimary()])
+              .width(36).height(40).onClick(() => this.pageStack.pop())
+            Text('音效中心').fontSize(20).fontWeight(FontWeight.Bold).fontColor(TC.textPrimary()).layoutWeight(1)
             Toggle({ type: ToggleType.Switch, isOn: this.state.enabled }).selectedColor(TC.accent()).enabled(!this.busy)
               .onChange((enabled: boolean) => this.enable(enabled))
-          }.width('100%').height(56).padding({ left: 18, right: 18 }).margin({ top: this.topAvoidHeight })
+          }.width('100%').height(54).padding({ left: 14, right: 16 }).margin({ top: this.topAvoidHeight })
           Row() {
-            Text(this.state.enabled ? '已选用：' + this.selectedTitle() : '音效已关闭').fontSize(14).fontColor(TC.textPrimary()).layoutWeight(1)
-            if (this.processing) { LoadingProgress().width(24).height(24).color(TC.accent()) }
-          }.width('100%').padding({ left: 18, right: 18 })
-          if (this.processing) { Text('正在准备音效，完成后继续播放').fontSize(12).fontColor(TC.textSecondary()).width('100%').padding({ left: 18 }) }
-          if (this.errorMessage) { Text(this.errorMessage).fontSize(12).fontColor(TC.accent()).width('100%').padding({ left: 18, right: 18 }) }
+            Text(this.state.enabled ? '已选用：' + this.selectedTitle() : '音效已关闭').fontSize(13).fontColor(TC.textPrimary()).layoutWeight(1)
+            if (this.processing) { LoadingProgress().width(20).height(20).color(TC.accent()) }
+          }.width('100%').padding({ left: 16, right: 16 })
+          if (this.processing) {
+            Text('正在准备音效，完成后继续播放').fontSize(11).fontColor(TC.textSecondary()).width('100%').padding({ left: 16 })
+          }
+          if (this.errorMessage) {
+            Text(this.errorMessage).fontSize(11).fontColor(TC.accent()).width('100%').padding({ left: 16, right: 16 })
+          }
           Scroll() {
-            Row({ space: 18 }) {
-              ForEach(this.categories, (category: string) => {
-                Text(category).fontSize(14).fontColor(this.category === category ? TC.accent() : TC.textSecondary())
-                  .fontWeight(this.category === category ? FontWeight.Bold : FontWeight.Regular).onClick(() => this.category = category)
-              }, (category: string) => category)
-            }.padding({ left: 18, right: 18, top: 10, bottom: 10 })
-          }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-          Scroll() {
-            Column({ space: 16 }) {
-              ForEach(AudioEffectService.catalog().filter((item: AudioEffectPreset) => item.category === this.category), (item: AudioEffectPreset) => {
-                Row({ space: 12 }) {
-                  SymbolGlyph($r('sys.symbol.waveform')).fontSize(24).fontColor([this.state.selectedId === item.id ? TC.accent() : TC.textSecondary()])
-                  Column({ space: 5 }) {
-                    Text(item.title).fontSize(16).fontColor(TC.textPrimary())
-                    Text(!this.supported.includes(item.config.nodeType) ? '当前设备不可用' : this.state.selectedId === item.id ? '当前选用' : '点击选用')
-                      .fontSize(11).fontColor(TC.textSecondary())
-                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  if (item.id.startsWith('custom-')) {
-                    SymbolGlyph($r('sys.symbol.trash')).fontSize(19).fontColor([TC.textSecondary()]).onClick(() => this.remove(item.id))
-                  }
-                  if (this.state.selectedId === item.id) { SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(22).fontColor([TC.accent()]) }
-                }.width('100%').padding(16).backgroundColor(this.state.selectedId === item.id ? TC.accentContainer() : TC.surfaceCard()).borderRadius(15)
-                  .enabled(!this.busy).opacity(this.supported.includes(item.config.nodeType) ? 1 : 0.55)
-                  .onClick(() => { if (this.supported.includes(item.config.nodeType)) { this.select(item.id) } })
-              }, (item: AudioEffectPreset) => item.id)
-              if (this.category === '自定义' && !this.state.custom.length) { Text('调节下方参数后，保存你的第一款音效').fontSize(13).fontColor(TC.textSecondary()) }
+            Column({ space: 14 }) {
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.categories, (category: string) => {
+                  this.CategoryChip(category)
+                }, (category: string) => category)
+              }.width('100%')
+
+              Grid() {
+                ForEach(this.presets(), (item: AudioEffectPreset) => {
+                  GridItem() { this.PresetCard(item) }
+                    .width('100%').height(EFFECT_CARD_HEIGHT)
+                }, (item: AudioEffectPreset) => item.id)
+              }
+              .columnsTemplate(this.template())
+              .columnsGap(EFFECT_CARD_GAP)
+              .rowsGap(EFFECT_CARD_GAP)
+              .width('100%')
+              .height(this.gridHeight())
+              .scrollBar(BarState.Off)
+
+              if (this.category === '自定义' && !this.state.custom.length) {
+                Text('调节下方参数后，保存你的第一款音效').fontSize(12).fontColor(TC.textSecondary()).width('100%')
+              }
               this.Editor()
-              Text('音效处理输出为 48 kHz / 16 bit 双声道。关闭音效可恢复歌曲的原始音质。').fontSize(11).fontColor(TC.textSecondary()).width('100%')
-            }.width('100%').padding({ left: 16, right: 16, bottom: 32 })
+              Text('音效处理输出为 48 kHz / 16 bit 双声道。关闭音效可恢复歌曲的原始音质。')
+                .fontSize(10).fontColor(TC.textSecondary()).width('100%')
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, bottom: 32 })
+            .onAreaChange((_oldArea: Area, area: Area) => this.updateColumns(Number(area.width)))
           }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
         }.width('100%').height('100%')
       }.width('100%').height('100%').backgroundColor(TC.pageBackground())

@@ -605,7 +605,7 @@ export struct SettingsPage {
               Row({ space: 12 }) {
                 Column({ space: 4 }) {
                   Text('状态栏歌词').fontSize(14).fontColor(TC.textPrimary())
-                  Text('悬浮显示当前歌词，调整颜色、宽度、字体、透明度和位置').fontSize(11).fontColor(TC.textSecondary())
+                  Text('在应用内页面顶部显示当前歌词，可调颜色、字号、宽度与透明度').fontSize(11).fontColor(TC.textSecondary())
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(18).fontColor([TC.textQuaternary()])
               }.width('100%').constraintSize({ minHeight: 48 }).onClick(() => this.pageStack.pushPathByName('StatusLyricsSettings', null))

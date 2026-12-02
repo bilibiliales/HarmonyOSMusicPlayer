@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SheetSkinFrame } from '../components/SheetSkin'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { common } from '@kit.AbilityKit'
@@ -407,7 +408,7 @@ export struct SongWiki {
         index = queue.length - 1
       }
       await playerController.setQueue(queue, index, true)
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
       return
     }
     if (resourceType === 'PLAYLIST' && item.resourceId) {

@@ -69,12 +69,30 @@ export function listeningTimeValue(raw: number | string | undefined): number {
 }
 
 /**
- * 以「不带 endTime 请求返回的 endTime」为唯一基准递减（不要按本地今天推算，否则会和接口的
- * 周/月切分错位）。周：每期 -7 天；月：每期 -该月天数。offset = 0 返回 0，
- * 表示不传 endTime，即接口默认的本周 / 本月；因为永远是基准减正数，不会翻到未来。
+ * 当前周期的结束边界，口径与接口一致：周 = 本周周六 0 点，月 = 本月最后一天 0 点。
+ *
+ * 关键：不带 endTime 请求时接口只回「上一个完整周期」（本周看到上周、本月看到上月），
+ * 所以想拿当前这一周 / 这一个月必须显式把这个边界带上——哪怕这一周还没过完。
  */
-export function listeningPeriodEnd(period: string, baseEnd: number, offset: number): number {
-  if (offset === 0 || baseEnd <= 0) { return 0 }
+export function listeningCurrentPeriodEnd(period: string, now: Date = new Date()): number {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  if (period === 'week') {
+    // 接口按「周日 ~ 周六」切分，本周的周六就是这一期的结束日
+    return new Date(today.getFullYear(), today.getMonth(), today.getDate() + (6 - today.getDay())).getTime()
+  }
+  return new Date(today.getFullYear(), today.getMonth() + 1, 0).getTime()
+}
+
+/**
+ * 某个 offset 对应的周期结束边界。offset = 0 是「本周/本月」：优先用已知基准
+ * （接口返回过 endTime 就用它的口径），没有基准时按本地今天算当前边界。
+ * 更早的周期一律从基准递减（周 −7 天、月 −该月天数），不用本地日期自己推算，
+ * 否则会和接口的周/月切分错位；因为永远减正数，不会翻到未来。
+ */
+export function listeningPeriodEnd(period: string, baseEnd: number, offset: number,
+  now: Date = new Date()): number {
+  if (offset === 0) { return baseEnd > 0 ? baseEnd : listeningCurrentPeriodEnd(period, now) }
+  if (baseEnd <= 0) { return 0 }
   if (period === 'week') { return baseEnd + offset * WEEK_MS }
   let end = baseEnd
   const step = offset < 0 ? -1 : 1
@@ -91,9 +109,9 @@ export function listeningPeriodEnd(period: string, baseEnd: number, offset: numb
  * 该周期的第一天（本地日期），用于画日期网格。
  * 与 endTime 共用同一个基准，保证「顶部写的周期」与「下面格子的日期」永远对得上。
  */
-export function listeningPeriodStart(period: string, baseEnd: number, offset: number): Date | null {
-  if (baseEnd <= 0) { return null }
-  const end = offset === 0 ? baseEnd : listeningPeriodEnd(period, baseEnd, offset)
+export function listeningPeriodStart(period: string, baseEnd: number, offset: number,
+  now: Date = new Date()): Date | null {
+  const end = listeningPeriodEnd(period, baseEnd, offset, now)
   if (end <= 0) { return null }
   const d = new Date(end)
   if (period === 'week') {
@@ -102,11 +120,12 @@ export function listeningPeriodStart(period: string, baseEnd: number, offset: nu
   return new Date(d.getFullYear(), d.getMonth(), 1)
 }
 
-/** 无数据时导航条显示的周期名，同样从接口基准推导。 */
-export function listeningPeriodTitle(period: string, baseEnd: number, offset: number): string {
-  if (baseEnd <= 0) { return period === 'week' ? '本周' : '本月' }
-  const value = listeningPeriodEnd(period, baseEnd, offset)
-  const end = new Date(value > 0 ? value : baseEnd)
+/** 无数据时导航条显示的周期名，同样从周期边界推导（首屏没有基准也能写出本周的日期）。 */
+export function listeningPeriodTitle(period: string, baseEnd: number, offset: number,
+  now: Date = new Date()): string {
+  const value = listeningPeriodEnd(period, baseEnd, offset, now)
+  if (value <= 0) { return period === 'week' ? '本周' : '本月' }
+  const end = new Date(value)
   if (period === 'month') { return `${end.getFullYear()}年${end.getMonth() + 1}月` }
   const start = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 6)
   return `${start.getFullYear()}.${start.getMonth() + 1}.${start.getDate()} — ${end.getMonth() + 1}.${end.getDate()}`

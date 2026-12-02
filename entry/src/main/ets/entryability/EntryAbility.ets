@@ -207,7 +207,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
-    StatusLyricsService.refreshPermission().catch((error: Error) => console.error(error.message));
+    StatusLyricsService.refresh().catch((error: Error) => console.error(error.message));
     NearbyShareSession.setForeground(true);
     playerController.onAppForeground();
     // Ability has brought to foreground

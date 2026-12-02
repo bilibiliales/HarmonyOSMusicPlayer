@@ -3,6 +3,7 @@ import { common, OpenLinkOptions } from '@kit.AbilityKit'
 import { VipGrowthClaimResponse, VipGrowthResponse, VipInfoResponse } from '../models/api'
 import { ApiClient } from '../services/ApiClient'
 import { SleepTimerService } from '../services/SleepTimerService'
+import { SleepTimerSheet } from './SleepTimerSheet'
 import { parseVipInfo, VipDisplayInfo } from '../services/VipService'
 import { AuthStore } from '../stores/AuthStore'
 import { TC } from '../services/ThemeColors'
@@ -51,16 +52,10 @@ export struct Sidebar {
   private loadedVip: boolean = false
 
   @State sleepSheetVisible: boolean = false
-  @State selectedMinutes: number = 30
-  @State customMinutes: number = 0
   @State sleepRefresh: number = 0
   @State sleepRemainingMs: number = 0
   @State sleepEnabled: boolean = false
-  @State sleepStopAfterSong: boolean = false
-  /** 自定义时长编辑面板（小时 / 分钟），不依赖系统时钟，避免日期错位。 */
-  @State private customEditing: boolean = false
-  @State private customHour: number = 0
-  @State private customMinute: number = 30
+  /** 只用于侧边栏「定时关闭」那一行显示剩余时间。 */
   private sleepTicker: number = -1
 
   private menuItems: SidebarMenuItem[] = [
@@ -425,245 +420,16 @@ export struct Sidebar {
   private refreshSleepDisplay(): void {
     this.sleepRemainingMs = SleepTimerService.remainingMs
     this.sleepEnabled = SleepTimerService.enabled
-    this.sleepStopAfterSong = SleepTimerService.stopAfterSong
     this.sleepRefresh++
-  }
-
-  private sleepStatusText(): string {
-    if (!this.sleepEnabled) {
-      return '选择时长后开始倒计时，仅在播放时递减'
-    }
-    if (this.sleepStopAfterSong) {
-      return '倒计时结束后将播完当前歌曲再暂停'
-    }
-    return '倒计时归零将立即暂停播放'
-  }
-
-  private customLabel(): string {
-    if (this.customMinutes <= 0 && this.selectedMinutes <= 0) { return '点击设置' }
-    if (this.customEditing || (this.customMinutes === 0 && this.selectedMinutes === -1)) {
-      return `${this.customHour} 小时 ${this.customMinute} 分钟`
-    }
-    if (this.customMinutes > 0) { return `${this.customMinutes} 分钟` }
-    return `${this.selectedMinutes} 分钟`
-  }
-
-  /** 应用内嵌时长编辑面板：把小时/分钟换算成总分钟并立即生效。 */
-  private applyCustomDuration(): void {
-    const mins = Math.max(1, this.customHour * 60 + this.customMinute)
-    this.customMinutes = mins
-    this.selectedMinutes = -1
-    this.customEditing = false
-    SleepTimerService.startMs(mins * 60 * 1000, SleepTimerService.stopAfterSong)
-    this.refreshSleepDisplay()
-  }
-
-  private selectSleepMinutes(minutes: number): void {
-    this.selectedMinutes = minutes
-    this.customMinutes = 0
-    SleepTimerService.start(minutes, SleepTimerService.stopAfterSong)
-    this.refreshSleepDisplay()
-  }
-
-  private onSleepToggle(on: boolean): void {
-    if (on) {
-      const mins = this.customMinutes > 0
-        ? this.customMinutes
-        : (this.selectedMinutes > 0 ? this.selectedMinutes : 30)
-      SleepTimerService.startMs(mins * 60 * 1000, SleepTimerService.stopAfterSong)
-      if (this.customMinutes > 0) {
-        this.selectedMinutes = -1
-      } else {
-        this.selectedMinutes = mins
-      }
-    } else {
-      SleepTimerService.cancel()
-    }
-    this.refreshSleepDisplay()
   }
 
   @Builder
   private skin_SleepSheetBuilder() {
     SheetSkinFrame() {
-      this.SleepSheetBuilder()
+      // 和播放页「更多 → 定时关闭」共用同一个面板
+      SleepTimerSheet({ onClose: () => this.sleepSheetVisible = false })
     }
   }
-
-  @Builder
-  private SleepSheetBuilder() {
-    Scroll() {
-      Column({ space: 16 }) {
-        Column({ space: 6 }) {
-          Text('定时关闭播放')
-            .fontSize(17)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(TC.textPrimary())
-          Text(this.sleepStatusText())
-            .fontSize(12)
-            .fontColor(TC.textSecondary())
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Center)
-
-        if (this.sleepEnabled) {
-          Text(SleepTimerService.format(this.sleepRemainingMs))
-            .fontSize(46)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(TC.textPrimary())
-            .margin({ top: 2, bottom: 2 })
-        }
-
-        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignContent: FlexAlign.SpaceBetween }) {
-          ForEach([10, 20, 30, 45, 60, 90], (minutes: number) => {
-            Column({ space: 4 }) {
-              Text(`${minutes}`)
-                .fontSize(20)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(this.selectedMinutes === minutes && this.sleepEnabled ? TC.textOnAccent() : TC.textPrimary())
-              Text('分钟')
-                .fontSize(10)
-                .fontColor(TC.textSecondary())
-            }
-            .width(86)
-            .height(86)
-            .borderRadius(43)
-            .backgroundColor(this.selectedMinutes === minutes && this.sleepEnabled ? TC.accent() : TC.surfaceInset())
-            .justifyContent(FlexAlign.Center)
-            .alignItems(HorizontalAlign.Center)
-            .onClick(() => this.selectSleepMinutes(minutes))
-          }, (minutes: number) => `${minutes}`)
-        }
-        .width('100%')
-
-        Column({ space: 10 }) {
-          Row({ space: 10 }) {
-            SymbolGlyph($r('sys.symbol.clock'))
-              .fontSize(18)
-              .fontColor([TC.textBody()])
-            Text('自定义时长')
-              .fontSize(14)
-              .fontColor(TC.textBody())
-            Blank()
-            Text(this.customLabel())
-              .fontSize(12)
-              .fontColor(TC.textSecondary())
-            SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(15)
-              .fontColor([TC.textQuaternary()])
-              .rotate({ angle: this.customEditing ? 90 : 0 })
-              .animation({ duration: 150 })
-          }
-          .width('100%')
-          .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-          .backgroundColor(TC.surfaceInset())
-          .borderRadius(14)
-          .onClick(() => this.customEditing = !this.customEditing)
-
-          if (this.customEditing) {
-            Column({ space: 12 }) {
-              Row() {
-                Text('小时').fontSize(12).fontColor(TC.textSecondary()).layoutWeight(1)
-                Row({ space: 14 }) {
-                  SymbolGlyph($r('sys.symbol.minus')).fontSize(16).fontColor([TC.textSecondary()])
-                    .onClick(() => this.customHour = Math.max(0, this.customHour - 1))
-                  Text(`${this.customHour}`).fontSize(16).fontColor(TC.textPrimary())
-                    .width(34).textAlign(TextAlign.Center)
-                  SymbolGlyph($r('sys.symbol.plus')).fontSize(16).fontColor([TC.textSecondary()])
-                    .onClick(() => this.customHour = Math.min(23, this.customHour + 1))
-                }
-              }.width('100%')
-              Row() {
-                Text('分钟').fontSize(12).fontColor(TC.textSecondary()).layoutWeight(1)
-                Row({ space: 14 }) {
-                  SymbolGlyph($r('sys.symbol.minus')).fontSize(16).fontColor([TC.textSecondary()])
-                    .onClick(() => this.customMinute = Math.max(1, this.customMinute - 1))
-                  Text(`${this.customMinute}`).fontSize(16).fontColor(TC.textPrimary())
-                    .width(34).textAlign(TextAlign.Center)
-                  SymbolGlyph($r('sys.symbol.plus')).fontSize(16).fontColor([TC.textSecondary()])
-                    .onClick(() => this.customMinute = Math.min(59, this.customMinute + 1))
-                }
-              }.width('100%')
-              Button('使用此时长')
-                .width('100%').height(38)
-                .fontSize(13)
-                .backgroundColor(TC.accent())
-                .fontColor(TC.textOnAccent())
-                .borderRadius(10)
-                .onClick(() => this.applyCustomDuration())
-            }
-            .width('100%')
-            .padding(14)
-            .backgroundColor(TC.surfaceInset())
-            .borderRadius(14)
-          }
-        }
-        .width('100%')
-
-        Row({ space: 12 }) {
-          Column({ space: 3 }) {
-            Text('开启定时关闭')
-              .fontSize(14)
-              .fontColor(TC.textBody())
-            Text('倒计时仅在播放时递减')
-              .fontSize(10)
-              .fontColor(TC.textQuaternary())
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-          Toggle({ type: ToggleType.Switch, isOn: this.sleepEnabled })
-            .onChange((on: boolean) => this.onSleepToggle(on))
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        .backgroundColor(TC.surfaceInset())
-        .borderRadius(14)
-
-        Row({ space: 12 }) {
-          Column({ space: 3 }) {
-            Text('播完整首歌后停止')
-              .fontSize(14)
-              .fontColor(TC.textBody())
-            Text('等待当前歌曲自然结束后暂停')
-              .fontSize(10)
-              .fontColor(TC.textQuaternary())
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-          Toggle({ type: ToggleType.Switch, isOn: this.sleepStopAfterSong })
-            .onChange((on: boolean) => {
-              SleepTimerService.stopAfterSong = on
-              this.refreshSleepDisplay()
-            })
-        }
-        .width('100%')
-        .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-        .backgroundColor(TC.surfaceInset())
-        .borderRadius(14)
-
-        if (this.sleepEnabled) {
-          Button('取消定时关闭')
-            .width('100%')
-            .height(44)
-            .backgroundColor(TC.accentContainer())
-            .fontColor(TC.accentSoft())
-            .borderRadius(14)
-            .onClick(() => {
-              SleepTimerService.cancel()
-              this.refreshSleepDisplay()
-            })
-        }
-      }
-      .width('100%')
-      .padding({ left: 20, right: 20, top: 20, bottom: 28 })
-    }
-    .width('100%')
-    .height('100%')
-    .scrollBar(BarState.Off)
-    .edgeEffect(EdgeEffect.Spring)
-  }
-
-
-
 
   build() {
     Stack({ alignContent: Alignment.Start }) {
@@ -846,7 +612,7 @@ export struct Sidebar {
       }
     })
     .bindSheet(this.sleepSheetVisible, this.skin_SleepSheetBuilder(), {
-      height: '64%',
+      height: '72%',
       backgroundColor: TC.sheetBackground(),
       showClose: false,
       dragBar: true,

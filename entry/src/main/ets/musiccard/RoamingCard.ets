@@ -1,4 +1,5 @@
 import { FmQuickScene } from '../services/FmRoamingApi'
+import { fmSceneIcon } from './FmSceneIcon'
 
 let roamingStorage = new LocalStorage()
 
@@ -16,7 +17,7 @@ struct RoamingCard {
   @LocalStorageProp('fmSubmode') fmSubmode: string = ''
   @LocalStorageProp('fmQuickScenes') fmQuickScenes: FmQuickScene[] = [
     { title: '伤感', submode: 'NIGHT_EMO' }, { title: '助眠', submode: 'SLEEP_HELP' },
-    { title: '放松', submode: 'RELAX' }, { title: '运动', submode: 'EXERCISE' }
+    { title: '运动', submode: 'EXERCISE' }, { title: '通勤', submode: 'COMMUTE' }
   ]
   private actionSeq: number = 0
 
@@ -37,10 +38,16 @@ struct RoamingCard {
     } })
   }
 
+  /** 场景图标走打包进 app.media 的两套 PNG（白色选中 / 灰色未选中）。 */
+  private sceneIcon(scene: FmQuickScene): Resource {
+    const active = this.fmMode === 'SCENE_RCMD' && this.fmSubmode === scene.submode
+    return fmSceneIcon(scene.title, scene.submode, active)
+  }
+
   @Builder
   private Mode(icon: Resource, title: string, submode: string) {
     Column({ space: 5 }) {
-      SymbolGlyph(icon).fontSize(23).fontColor([this.fmMode === 'SCENE_RCMD' && this.fmSubmode === submode ? '#ffffff' : '#bfc0c8'])
+      Image(icon).width(24).height(24).objectFit(ImageFit.Contain)
       Text(title).fontSize(11).fontWeight(this.fmMode === 'SCENE_RCMD' && this.fmSubmode === submode ? FontWeight.Bold : FontWeight.Regular)
         .fontColor(this.fmMode === 'SCENE_RCMD' && this.fmSubmode === submode ? '#ffffff' : '#bfc0c8')
     }.layoutWeight(1).height('100%').justifyContent(FlexAlign.Center)
@@ -56,7 +63,8 @@ struct RoamingCard {
           } else {
             Stack() {
               Column().width(50).height(50).backgroundColor('#6f7180').borderRadius(6)
-              SymbolGlyph($r("app.media.ic_recommend")).fontSize(24).fontColor(['#ffffff'])
+              Image($r('app.media.ic_recommend')).width(26).height(26)
+                .objectFit(ImageFit.Contain).fillColor('#ffffff')
             }.width(50).height(50)
           }
           Column({ space: 5 }) {
@@ -76,8 +84,7 @@ struct RoamingCard {
       Divider().color('#72737e').opacity(0.5)
       Row() {
         ForEach(this.fmQuickScenes, (scene: FmQuickScene) => {
-          this.Mode(scene.submode === 'SLEEP_HELP' ? $r('sys.symbol.moon') :
-            scene.submode === 'NIGHT_EMO' ? $r('sys.symbol.heart') : $r("app.media.ic_recommend"), scene.title, scene.submode)
+          this.Mode(this.sceneIcon(scene), scene.title, scene.submode)
         }, (scene: FmQuickScene) => scene.submode)
       }.width('100%').height(60).backgroundColor('rgba(255,255,255,0.05)')
     }.width('100%').height('100%').backgroundColor('#555764').clip(true)

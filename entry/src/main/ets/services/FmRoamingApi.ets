@@ -169,7 +169,8 @@ export class FmRoamingApi {
   static quickScenes(context?: common.Context): FmQuickScene[] {
     const options = FmRoamingApi.cached(context)
     const selected: FmQuickScene[] = []
-    for (const title of ['伤感', '助眠', '放松', '抒情']) {
+    // 桌面卡片只放 4 个：优先挑有本地图标（已打包进 app.media）的四个高频场景。
+    for (const title of ['伤感', '助眠', '运动', '通勤']) {
       const scene = options.find((option: FmSceneOption) => option.title.includes(title))
       if (scene) { selected.push({ title: scene.title, submode: scene.submode }) }
     }

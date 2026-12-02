@@ -11,6 +11,7 @@ import { BubbleTip } from '../services/BubbleTip'
 import { ApiClient } from '../services/ApiClient'
 import { AuthStore } from '../stores/AuthStore'
 import { TC } from '../services/ThemeColors'
+import { PublishEventPageParam } from '../pages/PublishEvent'
 
 @Component
 export struct ShareSheet {
@@ -53,19 +54,25 @@ export struct ShareSheet {
       this.pageStack.pushPathByName('LoginPage', null)
       return
     }
+    // 除动态转发外，其余资源统一进发布笔记页：可以补文字、@好友，再按 /share/resource 发布。
+    if (this.shareParam.type !== 'event') {
+      const resource: SharePageParam = {
+        type: this.shareParam.type, id: this.shareParam.id, name: this.shareParam.name,
+        img: this.shareParam.img, author: this.shareParam.author
+      }
+      const param: PublishEventPageParam = { resource: resource, onPublished: () => this.onShared() }
+      this.onClose()
+      this.pageStack.pushPathByName('PublishEventPage', param)
+      return
+    }
     this.sendingToDynamic = true
     const userId = this.authStore.userId
     this.shareMessage = ''
     try {
-      const response = this.shareParam.type === 'event' ?
-        await ApiClient.get<ShareResourceResponse>('/event/forward', [
-          { key: 'evId', value: this.shareParam.id },
-          { key: 'uid', value: this.shareParam.eventUserId || '' },
-          { key: 'forwards', value: '转发动态' }
-        ]) : await ApiClient.get<ShareResourceResponse>('/share/resource', [
-        { key: 'type', value: this.shareParam.type },
-        { key: 'id', value: this.shareParam.id },
-        { key: 'msg', value: '' }
+      const response = await ApiClient.get<ShareResourceResponse>('/event/forward', [
+        { key: 'evId', value: this.shareParam.id },
+        { key: 'uid', value: this.shareParam.eventUserId || '' },
+        { key: 'forwards', value: '转发动态' }
       ])
       if (userId !== this.authStore.userId) { return }
       if (response.code === 200) {

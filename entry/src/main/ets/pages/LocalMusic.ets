@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SheetSkinFrame } from '../components/SheetSkin'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { common } from '@kit.AbilityKit'
@@ -246,7 +247,7 @@ export struct LocalMusicPage {
     const tracks = this.visibleTracks()
     if (!tracks.length) { return }
     await playerController.setQueue(tracks.map((track: LocalTrack) => LocalLibrary.song(track)), index, true)
-    this.pageStack.pushPathByName('PlayPage', null)
+    NavGuard.openPlay(this.pageStack)
   }
 
   build() {

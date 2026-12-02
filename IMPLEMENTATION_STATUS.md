@@ -124,18 +124,103 @@
 - 顺手修正高度单位：图层的 `h` 和 `w` 一样是「按舞台宽度」的百分比，播放页之前当成
   「屏幕高度百分比」，导致实机比预览矮/扁；改用 `aspectRatio(w / h)` 换算，预览即所得。
 
-## 听歌足迹：周期基准与刷新
+## 状态栏歌词：改为应用内实现
 
-- 周期基准回到「不带 endTime 的请求返回的 `endTime`」：offset=0 不传 endTime，
-  往前翻一律从该基准递减（周 −7 天、月 −该月天数），不再用本地日期自己推算——
+- `ohos.permission.SYSTEM_FLOAT_WINDOW` 在 phone / tablet 上不可用（`system_grant` + `system_basic`，
+  第三方签名拿不到），已移除该权限声明，也不再创建 `TYPE_FLOAT` 系统窗口。
+- `StatusLyricsService` 只算「当前该显示哪一行」，把文字和外观写进 `AppStorage`
+  （`statusLyricText` / `statusLyricColor` / `statusLyricFontSize` / …），200 ms 刷一次。
+- 新增 `components/StatusLyricBar.ets`，挂在 `Index` 的 Stack 里、状态栏下方居中：
+  胶囊底 + 毛玻璃 + 单行省略，`HitTestMode.Transparent` 不抢标题栏点击；
+  进详情页由 `NavDestination` 盖住，切到桌面随之不可见，不留任何窗口。
+- 设置页只剩「开关 + 外观」：颜色 / 粗细胶囊 / 字号 / 不透明度 / 最大宽度 / 水平偏移 / 向下微调，
+  带一个和真机同款的预览卡片；`width` 现在表示「最大宽度」，浮条按文字长度自适应。
+
+## 播放页与设置页的紧凑版式
+
+统一原则：能一屏看到多少就摆多少，平板靠「一次显示更多」而不是把卡片拉宽。
+
+- 私人漫游模式选择（`FmModeSelector`）：全部模式改成紧凑网格（手机 2 列、平板 3~5 列，
+  走 `Responsive.columns`），场景模式只留文字——原来按标题猜的图标猜错反而误导；标题字号与留白一起收紧。
+- 音效中心（`AudioEffects`）：预设从整行宽列表改成图标 + 名称 + 状态的网格卡片，分类改成可换行胶囊；
+  均衡器竖向滑杆、按钮、保存行全部收窄高度，平板一屏能看到更多音效。
+- 定时关闭抽成 `components/SleepTimerSheet.ets`：侧边栏与播放页「更多 → 定时关闭」共用同一个面板，
+  六个时长用 `columnsTemplate('1fr 1fr 1fr')` + `rowsTemplate('1fr 1fr')` 锁死 3×2，
+  圆圈直径按网格宽度算、封顶 96vp，平板上整体居中。
+- 「更多」菜单把「播放页底部功能自定义」放到最底下，独立成一颗居中的强调色气泡
+  （胶囊 + 下方小尖角，`CustomizeBubble`），与上面的列表行明确区分、不加分隔线；
+  自定义面板的选项行左侧加图标，底部展示预览改成「图标为主 + 图标下方一行小字」。
+
+## 播放页重复入栈
+
+- 点歌是「先换队列（await）→ 再 push PlayPage」，连点同一条目时几段异步流程都会 push，
+  栈里会叠出多个播放页，返回要按好几次。新增 `services/NavGuard.ets` 统一收口入栈：
+  栈顶已经是 `PlayPage` 就直接忽略，其余情况（包括「播放页 → 百科页 → 播放页」）照常入栈，
+  其他页面不去重。
+- 所有 `pushPathByName('PlayPage', null)` 改为 `NavGuard.openPlay(pageStack)`（19 个文件、23 处），
+  桌面快捷方式回调走 `NavGuard.push()`，同样按名字判定。
+- 兜底：拿不到栈信息（`getAllPathName` 抛错）时照常入栈，避免把用户卡在列表页。
+- 回归脚本 `tools/check_nav_guard.cjs`：连点只入栈一次、播放页-百科-播放页放行、
+  其他页面可重复、异常时放行。
+
+## 播放页分享节目时不再跳详情
+
+- 根因：`shareSong()` 第一行就是 `if (this.isNonCatalogAudio()) { this.openAudioDetails(); return }`，
+  而节目（`programId`）命中「非曲库音频」，于是点分享被当成「打开详情」。
+- 现在节目优先按 `type: 'program'` 走分享面板（链接 `music.163.com/program?id=<programId>`），
+  只有本地文件与私人漫游仍回到对应详情页。
+
+## 节目（声音）歌词
+
+- `/voice/lyric?id=<programId>` 返回 `{ data: { lyricUrl } }`（没有歌词时 `data: null`），
+  真正的歌词是 CDN 上一份 JSON：`{ duration, sents: [{ beg, end, name, speaker, sylls: [...] }] }`，毫秒时间轴。
+- 新增 `services/VoiceLyric.ets`：把 JSON 转成播放页现成的 YRC 文本
+  （`[行开始,行时长](字开始,字时长,0)字…`），按标点把 ASR 的长句切成分句（22 字上限兜底），
+  这样歌词面板、状态栏歌词、锁屏歌词都复用同一条解析链路。
+- `SongMetadataCache.lyrics()` 遇到 `programId` 直接走 `/voice/lyric`，不再查主轨（主轨通常 uncollected）；
+  CDN 请求必须带浏览器 UA，否则 403（curl 默认 UA 就会被拒），http 失败再试 https；
+  结果按节目 id 落盘缓存（`voice_lyrics_<id>.json`），无歌词的节目记为 `nolyric` 并直接提示「这个节目暂无歌词」。
+- 歌词缓存键补上 `programId`（`Play.lyricKey`、`StatusLyricsService`、播控 `lyricSongId`），
+  避免两期节目共用同一主轨 id 时串歌词；播控锁屏歌词不再跳过节目。
+- 回归脚本 `tools/check_voice_lyrics.cjs`：分句、逐字时间、纯标点行丢弃、长句截断、异常输入。
+
+## 拼图模式拖拽修复
+
+- `ForEach` 的 key 从格子序号改成碎片编号：之前用 index 做 key，交换后 ArkUI 认为节点没变，
+  于是数组换了、画面不换，表现为「拖完两块没交换」。
+- 拖拽手势从每块碎片移到最外层 `Stack`（`GestureGroup(Sequence, LongPress, Pan)`），
+  碎片自身不再挂手势，状态刷新不会打断正在进行的拖拽；长按后按 `fingerList.localX/Y` 定位是哪一块。
+- 补了兜底：长按抬起后碎片保持浮起，点另一块也能交换；交换走 180 ms 动画。
+
+## 听歌足迹：默认显示本周 / 本月
+
+- 接口不带 `endTime` 时只回**上一个完整周期**（会出现「本周看到上周、本月看到上月」）。
+  现在 offset=0 一律显式带上当前周期的结束边界：周 = 本周周六 0 点，月 = 本月最后一天 0 点，
+  哪怕这一周/这一个月还没过完，首屏也直接是本周期（`listeningCurrentPeriodEnd`）。
+- 往前翻仍从基准递减（周 −7 天、月 −该月天数），不用本地日期自己推算——
   自算会和接口的周/月切分错位（周起始日、月边界都可能差一天）。
-- `endTime` 先按毫秒传（与接口返回同单位），无数据再退回秒；两次都拿不到就显示暂无。
-- 新增周期校验：返回数据的 `startTime` 必须落在请求的那个周/月里（周给 1.5 天容差），
+- `endTime` 先按毫秒传（与接口返回同单位），无数据再退回秒；当前周期两次都不行时
+  再用「此刻」试一次（有的代理只认当前时间），都拿不到才显示暂无。
+- 周期校验保留：返回数据的 `startTime` 必须落在请求的那个周/月里（周给 1.5 天容差），
   否则视为「该周期暂无」，避免「标题是上周、内容是本周」。
 - 日期网格优先用接口返回的 `startTime`（这份数据的权威周期）；接口没给时用与 endTime 同源的
   `listeningPeriodStart` 兜底，避免标题是 9 月、格子画成 11 月。
 - 下面的整块内容用 `ForEach` + `周期:offset:dataRevision` 做 key 重建，
   避免有参 `@Builder` 复用旧值导致「标题变了、数据没变」。
+
+## 桌面卡片：图标与月卡排版
+
+- 卡片里 `SymbolGlyph` 只认系统符号资源（`sys.symbol.*`），传 `app.media.ic_recommend`
+  会画成空白——截图里只剩一颗红圆点。足迹 / 乐签 / 漫游三张卡统一改成
+  `Image(...).fillColor('#ffffff')`；漫游的四个快捷场景也换成真实系统符号
+  （助眠 `moon`、伤感 `heart`、放松 `waveform`、其余 `music`），不再有空白图标。
+- 月卡日历不再写死 19vp 行高（六行会顶出卡片、最后一行被裁）：改成
+  「标题 + 星期行固定，日期行 `layoutWeight(1)` 均分剩余高度」，圆圈按行高
+  `height('86%') + aspectRatio(1)` 自适应，圈内字号 8；左边信息同步收紧
+  （品牌 18、标题 11、数字 30），数字不再被压成一条黑杠。
+- 月卡顶部的「2026/12」改为取这份数据的实际月份（原先写死本地当月，
+  接口回上月数据时会出现「12 月的日历配 11 月的数据」）；接口明确回 200 但没有数据时
+  清掉缓存的上个周期，避免卡片一直挂着旧数据。
 
 ## 播客：分享面板、分类切换与入口样式
 
@@ -161,3 +246,37 @@
 
 后端默认端口为 `3000`。电脑本机预览可尝试 `http://127.0.0.1:3000`，模拟器通常使用
 `http://10.0.2.2:3000`，真机需填写电脑的局域网地址并确保防火墙允许访问。
+
+## 私人漫游：减少推荐、桌面卡片图标
+
+- 「更多」菜单新增**减少推荐**（`services/RecommendTrash.ets` → `GET /fm_trash?id=`），放在
+  「设为铃声」之后、「播放页底部功能自定义」气泡之前，即菜单**倒数第二项**。
+  只有服务端返回 `code = 200` 才把歌曲 id 写进 `filesDir/fm_trash_reduced.json`
+  （最近 200 条），菜单文案随即变成「已减少推荐 / 已记录」；本地音频、电台节目不走该接口，
+  直接提示不支持。切歌时只读本地记录，不发请求。
+- 桌面漫游卡片的四个场景换成**打包进 `app.media` 的实心图标**（伤感 / 助眠 / 运动 / 通勤，
+  未选中的三个还有一套灰色 `_dim` 变体）。7 个场景图标（含专注、欢快、治愈）都已随包，
+  卡片按标题 + `submode` 在 `musiccard/FmSceneIcon.ets` 里本地映射，**不再为图标请求 CDN**。
+  注意 PNG 的 `fillColor` 不保证生效，所以选中/未选中用两套图而不是运行时染色；
+  卡片里依旧不能用 `SymbolGlyph` 渲染 `app.media`（会空白）。
+- `FmRoamingApi.quickScenes()` 的四个快捷场景改为「伤感 / 助眠 / 运动 / 通勤」优先
+  （这四类都有本地图标），目录里缺哪个就用剩余场景补齐。
+
+## 动态：发布笔记焕新、@ 提及、可见范围
+
+- `PublishEvent` 整页重排：纯圆角卡片式编辑器（26/22/18 三档圆角 + 胶囊按钮），
+  正文 140 字（`/share/resource` 的 `msg` 上限），附件从「只能加歌曲」扩展到
+  **单曲 / 歌单 / MV / 播客**，并支持分享面板带进来的节目、专辑预置。
+  发布参数统一走 `services/ShareResourceType.ets`：`program → djprogram`，
+  纯文字必须显式 `type=noresource`（缺 id 时服务端按 song 解析会失败）。
+- 选歌半模态在没有关键词时**默认展示「我喜欢的音乐」**（`/likelist` + `/song/detail` 前 40 首），
+  搜索时按分类走 `/search`（1 / 1000 / 1004 / 1009）；不再需要先打一个字才能选歌。
+- 正文输入 `@` 立即弹出半模态选人：`/get/userids?nicknames=` 取「昵称 → uid」，
+  选中后从正文里最后一个 `@` 处替换成 `@昵称 `（自动补空格），输入框自动聚焦，
+  插入后光标落到末尾。工具栏另有「提到」胶囊，等价于在文末敲 `@`。
+- 分享面板的「动态分享」不再静默发一条空文案：除动态转发（仍走 `/event/forward`）外，
+  统一进发布笔记页，先补文字、@ 好友再发布；`onPublished` 回调把分享数回写给来源页。
+- 本人发布的动态（动态流卡片与动态详情）的「更多」菜单新增**修改可见范围**
+  （`services/EventPrivacy.ets` → `/event/privacy?evId=&privacy=`，0 所有人 / 1 我关注的人 /
+  6 互相关注的人 / 2 仅自己）。半模态四选一，成功后回写列表并显示可见性徽标，失败保持原值。
+  `UserEventItem` 补了可选 `privacy` 字段，`EventPresentation.copy` 同步透传，避免点赞/删除后被抹掉。

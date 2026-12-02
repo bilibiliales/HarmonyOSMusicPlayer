@@ -56,9 +56,11 @@ import { FmModeSelector } from '../components/FmModeSelector'
 import { CoverPuzzle } from '../components/CoverPuzzle'
 import { PrivateFmService, FmModeOption } from '../services/PrivateFmService'
 import { PlayerActionCustomizer } from '../components/PlayerActionCustomizer'
-import { PlayerActions, PLAYER_ACTION_OPTIONS, PlayerActionOption } from '../services/PlayerActions'
+import { PlayerActions, PLAYER_ACTION_OPTIONS, PlayerActionOption, playerActionIcon } from '../services/PlayerActions'
 import { PLAYBACK_RATES, nearestPlaybackRate } from '../services/PlaybackRate'
+import { RecommendTrash } from '../services/RecommendTrash'
 import { SleepTimerService } from '../services/SleepTimerService'
+import { SleepTimerSheet } from '../components/SleepTimerSheet'
 
 @Component
 export struct Play {
@@ -135,8 +137,6 @@ export struct Play {
   @State bottomActions: string[] = PlayerActions.defaults()
   @State toolbarWidth: number = 360
   @State ratePreview: number = 1
-  @State timerMinutes: number = 30
-  @State timerAfterSong: boolean = false
   @StorageProp('privateFmMode') privateFmMode: string = ''
   private playerWindow?: window.Window
   private originalOrientation?: window.Orientation
@@ -144,6 +144,8 @@ export struct Play {
   @State commentTarget: CommentResource = { id: '', type: 0 }
   @State playlists: playlistType[] = []
   @State liked: boolean = false
+  /** 当前歌曲是否已经提交过「减少推荐」（本地记录回显，菜单文案用）。 */
+  @State recommendReduced: boolean = false
   @State vinylDiameter: number = 280
   @State downloadProgress: number = 0
   @State shareSheetVisible: boolean = false
@@ -220,6 +222,7 @@ export struct Play {
     this.castBlocked = !AppSettings.backgroundPlaybackEnabled
     this.checkNetwork()
     this.liked = this.playerStore.currentSong.liked || false
+    this.syncRecommendState()
     this.loadCommentSummary()
     this.loadRedCount()
     this.loadMusicQualities()
@@ -494,7 +497,8 @@ export struct Play {
 
   private lyricKey(): string {
     const song = this.playerStore.currentSong
-    return song.id + (song.localUri || '') + (song.localLrc || '') + (song.localYrc || '')
+    // 节目共用主轨 id 时靠 programId 区分，否则两期节目会沿用上一期的歌词
+    return song.id + (song.programId || '') + (song.localUri || '') + (song.localLrc || '') + (song.localYrc || '')
   }
 
   private isNonCatalogAudio(): boolean {
@@ -526,7 +530,7 @@ export struct Play {
     this.romaAvailable = false
     this.lyricProgressPosition = this.playerStore.position
     this.preciseLyricsLoaded = false
-    if (this.isNonCatalogAudio() && !this.playerStore.currentSong.localUri) {
+    if (this.isNonCatalogAudio() && !this.playerStore.currentSong.localUri && !this.playerStore.currentSong.programId) {
       this.lyricMessage = this.playerStore.currentSong.localUri ? '本地音频暂无歌词' : '电台音源暂无歌词'
       this.lyricsLoading = false
       return
@@ -538,7 +542,9 @@ export struct Play {
       }
       if (response.code !== 200 || response.nolyric || response.uncollected ||
         (!response.yrc?.lyric && !response.lrc?.lyric)) {
-        this.lyricMessage = response.uncollected ? '歌词暂未收录' : '这首歌暂无歌词'
+        // 节目大多没有歌词，只有部分有人声的节目才有
+        this.lyricMessage = this.playerStore.currentSong.programId ? '这个节目暂无歌词' :
+          (response.uncollected ? '歌词暂未收录' : '这首歌暂无歌词')
         return
       }
       const preciseLyrics = response.yrc?.lyric ? this.parseYrcLyrics(response.yrc.lyric) : []
@@ -571,7 +577,9 @@ export struct Play {
   }
 
   private async reloadSongPage(): Promise<void> {
-    if (this.playerStore.currentSong.localUri) { await this.loadLyrics(); return }
+    const song = this.playerStore.currentSong
+    // 节目也有歌词（部分人声节目），本地文件则不牵扯线上详情，两种情况都只重取歌词
+    if (song.localUri || song.programId) { await this.loadLyrics(); return }
     if (this.isNonCatalogAudio()) { this.openAudioDetails(); return }
     if (this.pageReloading || !this.playerStore.currentSong.id) {
       return
@@ -1377,13 +1385,26 @@ export struct Play {
   }
 
   private shareSong(): void {
+    const song = this.playerStore.currentSong
+    if (song.programId) {
+      // 节目直接分享节目链接；之前这里被 isNonCatalogAudio 拦去详情页，点了分享却先跳详情
+      this.shareParam = {
+        type: 'program',
+        id: song.programId,
+        name: song.name,
+        img: song.img,
+        author: song.author
+      }
+      this.shareSheetVisible = true
+      return
+    }
     if (this.isNonCatalogAudio()) { this.openAudioDetails(); return }
     this.shareParam = {
       type: 'song',
-      id: this.playerStore.currentSong.id,
-      name: this.playerStore.currentSong.name,
-      img: this.playerStore.currentSong.img,
-      author: this.playerStore.currentSong.author
+      id: song.id,
+      name: song.name,
+      img: song.img,
+      author: song.author
     }
     this.shareSheetVisible = true
   }
@@ -1452,6 +1473,7 @@ export struct Play {
       return
     }
     this.liked = this.playerStore.currentSong.liked || false
+    this.syncRecommendState()
     this.loadCommentSummary()
     this.loadLyrics()
     this.loadRedCount()
@@ -1478,6 +1500,7 @@ export struct Play {
   private async selectQueueSong(index: number): Promise<void> {
     await playerController.playAt(index, true)
     this.liked = this.playerStore.currentSong.liked || false
+    this.syncRecommendState()
     this.activeSheet = ''
     this.loadCommentSummary()
     this.loadLyrics()
@@ -1790,29 +1813,39 @@ export struct Play {
   }
 
   private actionIcon(id: string): Resource {
-    switch (id) {
-      case 'cast': return $r('sys.symbol.media_center')
-      case 'collect': return $r('sys.symbol.folder_badge_plus')
-      case 'download': return $r('sys.symbol.arrow_down_circle')
-      case 'wiki': return $r('sys.symbol.info_circle')
-      case 'album': case 'style': return $r('sys.symbol.opticaldisc')
-      case 'effects': return $r('sys.symbol.waveform')
-      case 'heart': return $r('sys.symbol.heart')
-      case 'timer': return $r('sys.symbol.clock')
-      case 'rate': return $r('sys.symbol.forward_end_fill')
-      case 'landscape': return $r('sys.symbol.arrow_up_left_and_arrow_down_right')
-      case 'lyrics': return $r('sys.symbol.textformat')
-      case 'share': return $r('sys.symbol.share')
-      case 'ringtone': return $r('sys.symbol.bell_fill')
-      case 'reload': return $r('sys.symbol.arrow_clockwise')
-      case 'cover': return $r('sys.symbol.arrow_down_circle')
-      case 'settings': return $r('sys.symbol.gearshape')
-      default: return $r('sys.symbol.plus_circle')
-    }
+    // 图标与「底部功能自定义」共用一份定义，避免两边对不上
+    return playerActionIcon(id)
   }
 
   private actionTitle(id: string): string {
     return PLAYER_ACTION_OPTIONS.find((option: PlayerActionOption) => option.id === id)?.title || id
+  }
+
+  /** 切歌后刷新「减少推荐」的菜单态：只读本地记录，不发请求。 */
+  private syncRecommendState(): void {
+    const song = this.playerStore.currentSong
+    RecommendTrash.load(this.getUIContext().getHostContext() as common.Context)
+    this.recommendReduced = !!song && RecommendTrash.reduced(song.id)
+  }
+
+  private async reduceRecommendation(): Promise<void> {
+    const song = this.playerStore.currentSong
+    if (!song || !song.id) { return }
+    if (this.recommendReduced) {
+      BubbleTip.show(this.getUIContext(), '这首歌已经减少推荐了')
+      return
+    }
+    if (this.isNonCatalogAudio()) {
+      BubbleTip.show(this.getUIContext(), '电台与本地音频暂不支持减少推荐')
+      return
+    }
+    try {
+      await RecommendTrash.reduce(song.id, this.getUIContext().getHostContext() as common.Context)
+      this.recommendReduced = true
+      BubbleTip.show(this.getUIContext(), '已减少推荐')
+    } catch (error) {
+      BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '减少推荐失败')
+    }
   }
 
   private performAction(id: string): void {
@@ -1831,6 +1864,7 @@ export struct Play {
       case 'lyrics': this.activeSheet = 'lyricSettings'; break
       case 'share': this.closeSheet(); this.shareSong(); break
       case 'ringtone': this.openRingtonePage(); break
+      case 'trash': this.reduceRecommendation(); break
       case 'reload': this.reloadSongPage(); break
       case 'cover': this.saveCoverFromMenu(); break
       case 'settings': this.closeSheet(); this.pageStack.pushPathByName('SettingsPage', null); break
@@ -1852,6 +1886,36 @@ export struct Play {
       Text(title).fontSize(16).fontColor(TC.textPrimary()).layoutWeight(1)
       Text(detail).fontSize(12).fontColor(TC.textSecondary())
     }.width('100%').height(58).padding({ left: 22, right: 22 }).onClick(action)
+  }
+
+  /**
+   * 「播放页底部功能自定义」入口：菜单最底部居中一颗独立气泡。
+   * 不跟随上面的列表行，用强调色实心胶囊 + 下方小尖角，视觉上明显是另一件事。
+   */
+  @Builder
+  private CustomizeBubble() {
+    Column() {
+      Row({ space: 7 }) {
+        SymbolGlyph($r('sys.symbol.list_bullet')).fontSize(15).fontColor([TC.textOnAccent()])
+        Text('播放页底部功能自定义').fontSize(13).fontColor(TC.textOnAccent())
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([TC.textOnAccent()])
+      }
+      .padding({ left: 16, right: 12, top: 9, bottom: 9 })
+      .backgroundColor(TC.accent())
+      .borderRadius(20)
+      .onClick(() => { this.closeSheet(); this.customizeVisible = true })
+
+      // 气泡尖角：旋转 45° 的小方块，压在胶囊下沿融进去
+      Row()
+        .width(10).height(10)
+        .backgroundColor(TC.accent())
+        .borderRadius(2)
+        .rotate({ angle: 45 })
+        .margin({ top: -6 })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Center)
+    .padding({ top: 16, bottom: 4 })
   }
 
   @Builder
@@ -1877,20 +1941,8 @@ export struct Play {
 
   @Builder
   private TimerSheet() {
-    Column({ space: 16 }) {
-      this.SheetHeader('定时关闭', SleepTimerService.enabled ? '剩余 ' + SleepTimerService.format(SleepTimerService.remainingMs) : '播放时开始倒计时')
-      Text(this.timerMinutes + ' 分钟').fontSize(27).fontColor(TC.textPrimary())
-      Slider({ value: this.timerMinutes, min: 5, max: 180, step: 5 }).width('90%').selectedColor(TC.accent())
-        .onChange((value: number) => this.timerMinutes = value)
-      Row() {
-        Text('播完整首歌后停止').fontSize(15).fontColor(TC.textPrimary()).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.timerAfterSong }).onChange((value: boolean) => this.timerAfterSong = value)
-      }.width('90%')
-      Row({ space: 18 }) {
-        Button('关闭定时').onClick(() => { SleepTimerService.cancel(); this.closeSheet() })
-        Button('开始定时').backgroundColor(TC.accent()).onClick(() => { SleepTimerService.start(this.timerMinutes, this.timerAfterSong); this.closeSheet() })
-      }
-    }.width('100%').padding({ bottom: 26 })
+    // 与侧边栏共用同一个组件，六个时长固定 3 列 × 2 行。
+    SleepTimerSheet({ onClose: () => this.closeSheet() })
   }
 
   @Builder
@@ -1921,7 +1973,7 @@ export struct Play {
         SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(23).fontColor([this.psIcon()]).onClick(() => this.setLandscape(false))
         Text(this.playerStore.isRoaming ? '私人漫游 · ' + PrivateFmService.current().title : this.playerStore.currentSong.name)
           .fontSize(16).fontColor(this.psText()).maxLines(1).layoutWeight(1).onClick(() => { if (this.playerStore.isRoaming) { this.fmModeVisible = true } })
-        SymbolGlyph($r('sys.symbol.arrow_right_up_and_square')).fontSize(23).fontColor([this.psIcon()]).onClick(() => this.shareSong())
+        SymbolGlyph($r('sys.symbol.share')).fontSize(23).fontColor([this.psIcon()]).onClick(() => this.shareSong())
         SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(23).fontColor([this.psIcon()]).onClick(() => this.activeSheet = 'more')
       }.width('100%').height(48).padding({ left: 20, right: 20 })
       Row({ space: 14 }) {
@@ -2151,11 +2203,15 @@ export struct Play {
           this.ToolOption($r('sys.symbol.clock'), '定时关闭', SleepTimerService.enabled ? SleepTimerService.format(SleepTimerService.remainingMs) : '未开启', () => this.performAction('timer'))
           this.ToolOption($r('sys.symbol.forward_end_fill'), '倍速播放', this.playerStore.playbackSpeed === 1 ? '关闭' : this.playerStore.playbackSpeed + '×', () => this.performAction('rate'))
           this.ToolOption($r('sys.symbol.gearshape'), '播放与显示设置', '', () => this.performAction('settings'))
-          this.ToolOption($r('sys.symbol.list_bullet'), '底部功能自定义', '', () => { this.closeSheet(); this.customizeVisible = true })
           Divider().color(TC.divider()).margin({ left: 20, right: 20 })
           this.ToolOption($r('sys.symbol.arrow_clockwise'), '重新加载', '', () => this.performAction('reload'))
           this.ToolOption($r('sys.symbol.arrow_down_circle'), '保存歌曲封面', '', () => this.performAction('cover'))
           this.ToolOption($r('sys.symbol.bell_fill'), '设为铃声', '', () => this.performAction('ringtone'))
+          // 倒数第二位（最后一位是下方的「播放页底部功能自定义」气泡）
+          this.ToolOption($r('sys.symbol.hand_thumbsdown'), this.recommendReduced ? '已减少推荐' : '减少推荐',
+            this.recommendReduced ? '已记录' : '少推这首歌', () => this.performAction('trash'))
+          // 菜单最底部：单独一个居中气泡，不和上面的列表行混在一起
+          this.CustomizeBubble()
         }.width('100%').padding({ bottom: 24 })
       }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
     }.width('100%').height('100%')
@@ -2349,7 +2405,7 @@ export struct Play {
             }
             .layoutWeight(1)
             .onClick(() => { if (this.playerStore.isRoaming) { this.fmModeVisible = true } })
-            SymbolGlyph($r('sys.symbol.arrow_right_up_and_square'))
+            SymbolGlyph($r('sys.symbol.share'))
               .fontSize(24)
               .fontColor([this.psIcon()])
               .onClick(() => this.shareSong())
@@ -2572,7 +2628,7 @@ export struct Play {
 
         Column().width(0).height(0)
           .bindSheet(this.toolsVisible, this.BottomSheet(), {
-            height: this.activeSheet === 'rate' ? 350 : this.activeSheet === 'timer' ? 400 : '78%',
+            height: this.activeSheet === 'rate' ? 350 : this.activeSheet === 'timer' ? 560 : '78%',
             backgroundColor: TC.sheetBackground(), showClose: false, dragBar: true,
             onDisappear: () => this.closeSheet()
           })

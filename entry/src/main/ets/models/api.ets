@@ -947,6 +947,8 @@ export interface UserEventItem {
   info: EventInfo
   pics?: EventPicture[]
   actName?: string
+  /** 可见范围：0 所有人 / 1 我关注的人 / 2 仅自己 / 6 互相关注的人（仅本人动态有意义）。 */
+  privacy?: number
 }
 
 export interface EventDetailPageParam {

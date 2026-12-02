@@ -33,7 +33,9 @@ struct CalendarCard {
         Image(this.cover).width(this.large() ? 32 : 22).height(this.large() ? 32 : 22)
           .objectFit(ImageFit.Cover).borderRadius(22)
       } else {
-        SymbolGlyph($r("app.media.ic_recommend")).fontSize(this.large() ? 19 : 14).fontColor(['#ffffff'])
+        // SymbolGlyph 不认 app.media 的 SVG，卡片里会渲染成空白，改用 Image
+        Image($r('app.media.ic_recommend')).width(this.large() ? 22 : 16).height(this.large() ? 22 : 16)
+          .objectFit(ImageFit.Contain).fillColor('#ffffff')
       }
     }.width(this.large() ? 44 : 30).height(this.large() ? 44 : 30)
   }
@@ -46,7 +48,7 @@ struct CalendarCard {
         Blank()
         Stack() {
           Circle().width(22).height(22).fill('#ef233c')
-          SymbolGlyph($r("app.media.ic_recommend")).fontSize(14).fontColor(['#ffffff'])
+          Image($r('app.media.ic_recommend')).width(13).height(13).objectFit(ImageFit.Contain).fillColor('#ffffff')
         }.width(22).height(22)
       }.width('100%')
       Blank().layoutWeight(this.large() ? 1 : 0.2)

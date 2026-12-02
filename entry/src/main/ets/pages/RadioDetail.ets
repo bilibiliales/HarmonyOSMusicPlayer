@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SheetSkinFrame } from '../components/SheetSkin'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { ResourceComments } from '../components/ResourceComments'
@@ -109,7 +110,7 @@ export struct RadioDetailPage {
     this.playing = true
     try {
       await RadioPlayback.play(this.programs, index)
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
     } catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '播放失败') }
     finally { this.playing = false }
   }
@@ -490,7 +491,7 @@ export struct RadioProgramPage {
     this.playing = true
     try {
       await RadioPlayback.play([this.program])
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
     } catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '播放失败') }
     finally { this.playing = false }
   }

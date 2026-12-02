@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SheetSkinFrame } from '../components/SheetSkin'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { DifmService, DifmSource, DifmStyle, DifmChannel, DifmTrack } from '../services/DifmService'
@@ -78,7 +79,7 @@ export struct DifmPage {
     try {
       await playerController.setQueue(this.tracks.map((track: DifmTrack) => DifmService.song(track, channel)), index, true)
       this.sheetVisible = false
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
     } catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '播放失败，请刷新频道曲目') }
     finally { this.playing = false }
   }

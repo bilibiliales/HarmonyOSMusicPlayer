@@ -1,3 +1,4 @@
+import { NavGuard } from '../services/NavGuard'
 import { SheetSkinFrame } from '../components/SheetSkin'
 import { SkinBackdrop } from '../components/SkinBackdrop'
 import { DjRadioItem } from '../models/api'
@@ -113,7 +114,7 @@ export struct RadioPage {
     this.playing = true
     try {
       await RadioPlayback.play(programs, index)
-      this.pageStack.pushPathByName('PlayPage', null)
+      NavGuard.openPlay(this.pageStack)
     } catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '播放失败') }
     finally { this.playing = false }
   }
