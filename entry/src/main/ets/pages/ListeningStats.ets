@@ -747,5 +747,9 @@ export struct ListeningStatsPage {
       .width('100%').height('100%').backgroundColor(TC.pageBackground())
     }
     .hideTitleBar(true)
+    .onReady((context: NavDestinationContext) => {
+      const parameter = context.pathInfo.param as Record<string, string> | undefined
+      if (parameter?.['period'] === 'month' || parameter?.['period'] === 'week') { this.currentPeriod = parameter['period'] }
+    })
   }
 }

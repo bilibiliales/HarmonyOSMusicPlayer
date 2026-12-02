@@ -1,6 +1,38 @@
 {
   "string": [
     {
+      "name": "calendar_card_name",
+      "value": "乐评日历"
+    },
+    {
+      "name": "calendar_card_description",
+      "value": "每日一签，点击播放乐签中的歌曲"
+    },
+    {
+      "name": "roaming_card_name",
+      "value": "私人漫游"
+    },
+    {
+      "name": "roaming_card_description",
+      "value": "快速播放、喜欢歌曲和切换漫游场景"
+    },
+    {
+      "name": "footprint_month_card_name",
+      "value": "听歌足迹 · 月历"
+    },
+    {
+      "name": "footprint_week_card_name",
+      "value": "听歌足迹 · 本周"
+    },
+    {
+      "name": "footprint_total_card_name",
+      "value": "听歌足迹 · 累计"
+    },
+    {
+      "name": "footprint_card_description",
+      "value": "查看真实收听时长，点击打开听歌足迹"
+    },
+    {
       "name": "music_card_name",
       "value": "云音乐播放器"
     },
@@ -39,6 +71,10 @@
     {
       "name": "shortcut_local_music",
       "value": "播放本地音乐"
+    },
+    {
+      "name": "reason_status_lyrics",
+      "value": "用于在屏幕上方悬浮显示当前歌词，可调整外观和位置"
     }
   ]
 }

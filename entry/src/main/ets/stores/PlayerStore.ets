@@ -23,6 +23,8 @@ export class PlayerStore {
   duration: number = 0
   playMode: PlayMode = PlayMode.LOOP
   isRoaming: boolean = false
+  playbackSpeed: number = 1
+  effectsApplied: boolean = false
   quality: string = 'exhigh'
   actualQuality: string = ''
   errorMessage: string = ''
@@ -114,6 +116,7 @@ export class PlayerStore {
   }
 
   qualityTitle(): string {
+    if (this.effectsApplied) { return '音效 · 48 kHz / 16 bit' }
     if (this.currentSong.localUri) { return (this.currentSong.localFormat || '本地音频').toUpperCase() }
     if (this.currentSong.programId || this.currentSong.isDifm) { return '原始音源' }
     return QUALITY_OPTIONS.find((item) => item.level === this.actualQuality)?.title || '音质待确认'

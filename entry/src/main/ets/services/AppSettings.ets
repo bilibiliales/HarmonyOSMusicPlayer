@@ -397,6 +397,9 @@ export class AppSettings {
           isPlaying: playerStore.isPlaying,
           liked: playerStore.currentSong.liked || false,
           playMode: playerStore.playMode,
+          isRoaming: playerStore.isRoaming,
+          fmMode: AppSettings.fmMode,
+          fmSubmode: AppSettings.fmSubmode,
           cover: playerStore.currentSong.img || playerStore.currentSong.remoteImg || ''
         }
         await MusicWidgetService.publish(AppSettings.context, widgetState)

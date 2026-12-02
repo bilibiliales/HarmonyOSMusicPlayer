@@ -17,6 +17,8 @@ import { Login } from './Login'
 import { SongWiki } from './SongWiki'
 import { SearchPage } from './Search'
 import { SettingsPage } from './Settings'
+import { StatusLyricsSettingsPage } from './StatusLyricsSettings'
+import { AudioEffectsPage } from './AudioEffects'
 import { DeviceManagementPage } from './DeviceManagementPage'
 import { DeviceDetailPage, DeviceDetailParam } from './DeviceDetailPage'
 import { FanClubListPage } from './FanClubListPage'
@@ -204,7 +206,7 @@ struct HomeIndex {
     this.musicCardBusy = true
     try {
       if (action === 'like' && !this.authStore.loggedIn) { this.pageStack.pushPathByName('LoginPage', null); return }
-      await MusicCardActionBridge.handle(action, songId, this.playerStore, this.authStore)
+      await MusicCardActionBridge.execute(action, songId, AppStorage.get<string>('musicCardRequestId') || '')
     } catch (error) {
       BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '卡片操作失败')
     } finally { this.musicCardBusy = false; this.consumeMusicCard() }
@@ -369,6 +371,10 @@ struct HomeIndex {
       SearchPage()
     } else if (name === 'SettingsPage') {
       SettingsPage()
+    } else if (name === 'StatusLyricsSettingsPage' || name === 'StatusLyricsSettings') {
+      StatusLyricsSettingsPage()
+    } else if (name === 'AudioEffectsPage') {
+      AudioEffectsPage()
     } else if (name === 'DeviceManagementPage') {
       DeviceManagementPage()
     } else if (name === 'DeviceDetailPage') {

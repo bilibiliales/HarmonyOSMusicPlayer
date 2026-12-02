@@ -264,6 +264,8 @@ export interface ArtistSongsPageParam {
 }
 
 export interface ApiSong {
+  /** 私人漫游推荐算法标记；random 表示场景没有生效。 */
+  alg?: string
   id: number
   name: string
   picUrl?: string
@@ -1092,6 +1094,7 @@ export interface SongUrlData {
   level: string
   type: string
   size?: number
+  encodeType?: string
   freeTrialInfo?: Object | null
 }
 

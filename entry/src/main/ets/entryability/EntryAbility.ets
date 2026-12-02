@@ -2,6 +2,8 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { AppSettings } from '../services/AppSettings';
+import { StatusLyricsService } from '../services/StatusLyricsService';
+import { AudioEffectService } from '../services/AudioEffectService';
 import { ThemeService } from '../services/ThemeService';
 import { SkinService } from '../services/SkinService';
 import { DecorationStore } from '../services/DecorationStore';
@@ -25,6 +27,8 @@ export default class EntryAbility extends UIAbility {
   private async prepareCardRuntime(): Promise<void> {
     if (MusicCardActionBridge.ready()) { return; }
     await AppSettings.load(this.context);
+    await AudioEffectService.init(this.context);
+    await StatusLyricsService.init(this.context);
     const auth = new AuthStore();
     await AppSettings.loadAuth(auth);
     const store = new PlayerStore();
@@ -101,7 +105,8 @@ export default class EntryAbility extends UIAbility {
     const action = want.parameters?.musicCardAction;
     const songId = want.parameters?.musicCardSongId;
     if (typeof action === 'string') {
-      MusicCardActionBridge.publish(action, typeof songId === 'string' ? songId : '');
+      const requestId = want.parameters?.requestId;
+      MusicCardActionBridge.publish(action, typeof songId === 'string' ? songId : '', typeof requestId === 'string' ? requestId : '');
     }
   }
 
@@ -144,6 +149,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    StatusLyricsService.release().catch((error: Error) => console.error(error.message));
     MusicCardActionBridge.unbind();
     this.callee.off(MusicCardProtocol.METHOD);
     if (this.cardSubscriber) { commonEventManager.unsubscribe(this.cardSubscriber, () => {}); }
@@ -157,6 +163,8 @@ export default class EntryAbility extends UIAbility {
 
     try {
       await AppSettings.load(this.context);
+      await AudioEffectService.init(this.context);
+      await StatusLyricsService.init(this.context);
     } catch (err) {
       hilog.warn(DOMAIN, 'settings', 'Failed to load settings. Cause: %{public}s', JSON.stringify(err));
     }
@@ -199,6 +207,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    StatusLyricsService.refreshPermission().catch((error: Error) => console.error(error.message));
     NearbyShareSession.setForeground(true);
     playerController.onAppForeground();
     // Ability has brought to foreground

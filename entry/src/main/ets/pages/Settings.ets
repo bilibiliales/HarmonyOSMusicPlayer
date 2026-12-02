@@ -13,6 +13,8 @@ import { UserSettings, playRecordVisibilityPatch } from '../models/userSettings'
 import { UserSettingsService } from '../services/UserSettingsService'
 import { ThemeMode, ThemeService } from '../services/ThemeService'
 import { TC } from '../services/ThemeColors'
+import { StatusLyricsService } from '../services/StatusLyricsService'
+import { StatusLyricsConfig } from '../models/statusLyrics'
 
 @Component
 struct QualitySelector {
@@ -94,6 +96,8 @@ export struct SettingsPage {
       // 音效默认开启，只有原本关着时才需要重挂音效链。
       const needEffectsOn = !AppSettings.effectsEnabled
       await AppSettings.resetLocalSettings(context)
+      await StatusLyricsService.setEnabled(context, false)
+      await StatusLyricsService.setConfig(new StatusLyricsConfig())
       await ThemeService.setMode(ThemeMode.SYSTEM).catch(() => {})
       if (reenableBackground) {
         await playerController.setBackgroundPlayback(context, true).catch(() => {})
@@ -598,13 +602,24 @@ export struct SettingsPage {
                   .onChange((locked: boolean) => this.changeDesktop(this.playerStore.desktopLyricsVisible, locked))
               }.width('100%')
               Text('桌面歌词需要开启后台播放；外观与媒体控制由系统提供。').fontSize(11).fontColor(TC.textSecondary())
+              Row({ space: 12 }) {
+                Column({ space: 4 }) {
+                  Text('状态栏歌词').fontSize(14).fontColor(TC.textPrimary())
+                  Text('悬浮显示当前歌词，调整颜色、宽度、字体、透明度和位置').fontSize(11).fontColor(TC.textSecondary())
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(18).fontColor([TC.textQuaternary()])
+              }.width('100%').constraintSize({ minHeight: 48 }).onClick(() => this.pageStack.pushPathByName('StatusLyricsSettings', null))
               Row() {
                 Text('系统音效').fontSize(14).fontColor(TC.textPrimary()).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.effectsEnabled })
                   .selectedColor(TC.accent()).enabled(!this.featureBusy)
                   .onChange((enabled: boolean) => this.changeEffects(enabled))
               }.width('100%')
-              Text('使用设备默认音效，关闭后使用原始音频。当前系统未开放多频段均衡器调节。').fontSize(11).fontColor(TC.textSecondary())
+              Text('使用设备默认音效；音效中心可选择其他效果并自定义均衡器。').fontSize(11).fontColor(TC.textSecondary())
+              Row() {
+                Text('音效中心').fontSize(14).fontColor(TC.textPrimary()).layoutWeight(1)
+                SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(18).fontColor([TC.textQuaternary()])
+              }.width('100%').height(44).onClick(() => this.pageStack.pushPathByName('AudioEffectsPage', null))
               Text('在线播放音质').width('100%').fontSize(12).fontColor(TC.textBody())
               QualitySelector({ selected: $defaultOnlineQuality })
               Text('下载保存方式').width('100%').fontSize(14).fontColor(TC.textPrimary())

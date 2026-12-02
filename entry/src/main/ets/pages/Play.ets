@@ -46,10 +46,19 @@ import { PlayerStyleConfig } from '../models/decoration'
 import { DecoKeys } from '../services/DecorationRuntime'
 import { DecoColor } from '../services/DecorationColor'
 import { AppSettings } from '../services/AppSettings'
+import { AudioEffectService } from '../services/AudioEffectService'
 import { BubbleTip } from '../services/BubbleTip'
 import { QueueBatchService } from '../services/QueueBatchService'
 import { RectShape } from '@kit.ArkUI'
 import { TC } from '../services/ThemeColors'
+import { window } from '@kit.ArkUI'
+import { FmModeSelector } from '../components/FmModeSelector'
+import { CoverPuzzle } from '../components/CoverPuzzle'
+import { PrivateFmService, FmModeOption } from '../services/PrivateFmService'
+import { PlayerActionCustomizer } from '../components/PlayerActionCustomizer'
+import { PlayerActions, PLAYER_ACTION_OPTIONS, PlayerActionOption } from '../services/PlayerActions'
+import { PLAYBACK_RATES, nearestPlaybackRate } from '../services/PlaybackRate'
+import { SleepTimerService } from '../services/SleepTimerService'
 
 @Component
 export struct Play {
@@ -116,7 +125,21 @@ export struct Play {
   @Consume('playerStore') playerStore: PlayerStore
   @Consume('authStore') authStore: AuthStore
 
-  @State activeSheet: string = ''
+  @State @Watch('onToolSheetChanged') activeSheet: string = ''
+  @StorageProp('audioEffectsVersion') @Watch('syncVocalMix') audioEffectsVersion: number = 0
+  @State vocalMix: number = AudioEffectService.snapshot().config.vocalMix
+  @State toolsVisible: boolean = false
+  @State customizeVisible: boolean = false
+  @State fmModeVisible: boolean = false
+  @State landscapeMode: boolean = false
+  @State bottomActions: string[] = PlayerActions.defaults()
+  @State toolbarWidth: number = 360
+  @State ratePreview: number = 1
+  @State timerMinutes: number = 30
+  @State timerAfterSong: boolean = false
+  @StorageProp('privateFmMode') privateFmMode: string = ''
+  private playerWindow?: window.Window
+  private originalOrientation?: window.Orientation
   @State commentsVisible: boolean = false
   @State commentTarget: CommentResource = { id: '', type: 0 }
   @State playlists: playlistType[] = []
@@ -204,6 +227,8 @@ export struct Play {
     this.loadLyrics()
     this.startLyricTracking()
     this.playerStyle = PlayerStyleConfig.from(this.playerStyleRaw)
+    PlayerActions.load(this.getUIContext().getHostContext() as common.Context)
+      .then((actions: string[]) => this.bottomActions = actions).catch(() => {})
   }
 
   private onPlayerStyleChanged(): void {
@@ -262,6 +287,7 @@ export struct Play {
   }
 
   aboutToDisappear(): void {
+    this.restoreOrientation()
     this.downloadTask?.cancel()
     this.downloadTask = undefined
     if (this.lyricTimer !== -1) {
@@ -315,7 +341,7 @@ export struct Play {
         this.loadCommentSummary()
         return
       }
-      if (this.showLyrics && this.preciseLyricsLoaded) {
+      if ((this.showLyrics || this.landscapeMode) && this.preciseLyricsLoaded) {
         this.updateLyricProgressClock()
       }
       this.updateCurrentLyric()
@@ -337,13 +363,13 @@ export struct Play {
       this.lyricClockTimestamp = now
       this.lastPlayerPosition = playerPosition
     } else if (playerPosition !== this.lastPlayerPosition) {
-      const predicted = this.lyricClockPosition + now - this.lyricClockTimestamp
+      const predicted = this.lyricClockPosition + (now - this.lyricClockTimestamp) * this.playerStore.playbackSpeed
       this.lyricClockPosition = Math.abs(playerPosition - predicted) > 250 ? playerPosition :
         predicted + (playerPosition - predicted) * 0.2
       this.lyricClockTimestamp = now
       this.lastPlayerPosition = playerPosition
     }
-    const interpolated = this.lyricClockPosition + now - this.lyricClockTimestamp
+    const interpolated = this.lyricClockPosition + (now - this.lyricClockTimestamp) * this.playerStore.playbackSpeed
     this.lyricProgressPosition = Math.max(0, Math.min(this.playerStore.duration || interpolated, interpolated))
   }
 
@@ -528,7 +554,7 @@ export struct Play {
         this.lyricMessage = '歌词格式暂时无法解析'
       } else {
         this.updateCurrentLyric()
-        if (this.showLyrics) {
+        if (this.showLyrics || this.landscapeMode) {
           setTimeout(() => this.scrollToCurrentLyric(false), 80)
         }
       }
@@ -603,13 +629,13 @@ export struct Play {
       return
     }
     this.currentLyricIndex = nextIndex
-    if (this.showLyrics && !this.lyricUserScrolling && nextIndex >= 0) {
+    if ((this.showLyrics || this.landscapeMode) && !this.lyricUserScrolling && nextIndex >= 0) {
       this.scrollToCurrentLyric(true)
     }
   }
 
   private scrollToCurrentLyric(smooth: boolean): void {
-    if (!this.showLyrics || this.currentLyricIndex < 0 || this.lyricLines.length === 0) {
+    if ((!this.showLyrics && !this.landscapeMode) || this.currentLyricIndex < 0 || this.lyricLines.length === 0) {
       return
     }
     this.lyricAutoScrolling = true
@@ -1398,7 +1424,7 @@ export struct Play {
       return
     }
     this.switchingSong = true
-    if (this.showLyrics) {
+    if (this.showLyrics || this.landscapeMode) {
       this.performSongSwitch(direction, false)
       return
     }
@@ -1526,7 +1552,7 @@ export struct Play {
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.psText())
-          Text(this.lyricUserScrolling ? '已暂停跟随 · 点击歌词跳转' :
+          Text(this.landscapeMode ? '点击歌词跳转播放位置' : this.lyricUserScrolling ? '已暂停跟随 · 点击歌词跳转' :
             (this.hasPreciseLyrics() ? '逐字歌词 · 点击歌词返回唱片' : '点击歌词返回唱片'))
             .fontSize(9)
             .fontColor(this.lyricUserScrolling ? TC.accentSoft() : this.psDim())
@@ -1537,6 +1563,7 @@ export struct Play {
           this.AuxBubble()
           SymbolGlyph($r('sys.symbol.gearshape')).fontSize(18).fontColor([this.psIcon()])
             .onClick(() => this.activeSheet = 'lyricSettings')
+          if (!this.landscapeMode) {
           Row({ space: 5 }) {
             SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
               .fontSize(14).fontColor([this.psIcon()])
@@ -1555,6 +1582,7 @@ export struct Play {
           .backgroundColor('rgba(255,255,255,0.08)')
           .borderRadius(14)
           .onClick(() => this.closeLyrics())
+          }
         }
         }
         .width('100%')
@@ -1588,7 +1616,7 @@ export struct Play {
         Stack() {
           List({ space: this.lyricAppearance.spacing, scroller: this.lyricScroller }) {
             ListItem() {
-              Column().height(this.lyricsImmersive ? this.topAvoidHeight + 58 : 175)
+              Column().height(this.landscapeMode ? 32 : this.lyricsImmersive ? this.topAvoidHeight + 58 : 175)
             }
             ForEach(this.lyricLines, (line: LyricLine, index: number) => {
               ListItem() {
@@ -1649,7 +1677,7 @@ export struct Play {
             }, (line: LyricLine, index: number) =>
               `${index}-${line.time}-${this.lyricCentered() ? 'c' : 'l'}-${this.showTranslation ? 1 : 0}-${this.showRoma ? 1 : 0}`)
             ListItem() {
-              Column().height(this.lyricsImmersive ? 280 : 195)
+              Column().height(this.landscapeMode ? 70 : this.lyricsImmersive ? 280 : 195)
             }
           }
           .width('100%')
@@ -1676,6 +1704,7 @@ export struct Play {
             .align(Alignment.Bottom)
             .margin({ bottom: 12 })
           }
+          if (AudioEffectService.enabled() && AudioEffectService.snapshot().config.nodeType === 204) { this.VocalMixControl() }
         }
         .layoutWeight(1)
         .width('100%')
@@ -1702,17 +1731,238 @@ export struct Play {
     }
   }
 
+  private syncVocalMix(): void { this.vocalMix = AudioEffectService.snapshot().config.vocalMix }
+
+  private async applyVocalMix(): Promise<void> {
+    const state = AudioEffectService.snapshot()
+    if (!state.enabled || state.config.nodeType !== 204) { return }
+    state.config.vocalMix = this.vocalMix
+    try { await AudioEffectService.apply(state.config) }
+    catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '人声比例调整失败') }
+  }
+
+  @Builder
+  private VocalMixControl() {
+    Column({ space: 6 }) {
+      Slider({ value: this.vocalMix, min: 0, max: 1, step: 0.01, direction: Axis.Vertical, reverse: true })
+        .width(32).height(130).selectedColor(this.psProgress()).blockSize({ width: 15, height: 15 })
+        .onChange((value: number, mode: SliderChangeMode) => { this.vocalMix = value; if (mode === SliderChangeMode.End) { this.applyVocalMix() } })
+      Text('人声').fontSize(12).fontColor(this.psText())
+      Text(Math.round(this.vocalMix * 100) + '%').fontSize(10).fontColor(this.psDim())
+    }.width(50).padding({ top: 8, bottom: 8 }).backgroundColor('rgba(30,30,30,0.6)').borderRadius(18)
+      .align(Alignment.BottomEnd).margin({ right: 8, bottom: 10 })
+  }
+
+  private onToolSheetChanged(): void {
+    this.toolsVisible = this.activeSheet.length > 0
+    if (this.activeSheet === 'rate') { this.ratePreview = this.playerStore.playbackSpeed }
+  }
+
+  private async setLandscape(enabled: boolean): Promise<void> {
+    try {
+      if (!this.playerWindow) {
+        this.playerWindow = await window.getLastWindow(this.getUIContext().getHostContext() as common.UIAbilityContext)
+        this.originalOrientation = this.playerWindow.getPreferredOrientation()
+      }
+      const orientation = this.originalOrientation === undefined ? window.Orientation.UNSPECIFIED : this.originalOrientation
+      await this.playerWindow.setPreferredOrientation(enabled ? window.Orientation.AUTO_ROTATION_LANDSCAPE : orientation)
+      this.landscapeMode = enabled
+      this.lyricsImmersive = false
+      this.lyricClockTimestamp = 0
+      setTimeout(() => this.scrollToCurrentLyric(false), 120)
+    } catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '无法切换屏幕方向') }
+  }
+
+  private restoreOrientation(): void {
+    if (this.playerWindow && this.originalOrientation !== undefined) {
+      this.playerWindow.setPreferredOrientation(this.originalOrientation).catch(() => {})
+    }
+  }
+
+  private async selectFmMode(option: FmModeOption): Promise<void> {
+    this.fmModeVisible = false
+    try { await PrivateFmService.switchMode(option.mode, option.submode) }
+    catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '模式切换失败') }
+  }
+
+  private isPuzzle(): boolean {
+    return this.playerStore.isRoaming && PrivateFmService.current().submode === 'PUZZLE'
+  }
+
+  private actionIcon(id: string): Resource {
+    switch (id) {
+      case 'cast': return $r('sys.symbol.media_center')
+      case 'collect': return $r('sys.symbol.folder_badge_plus')
+      case 'download': return $r('sys.symbol.arrow_down_circle')
+      case 'wiki': return $r('sys.symbol.info_circle')
+      case 'album': case 'style': return $r('sys.symbol.opticaldisc')
+      case 'effects': return $r('sys.symbol.waveform')
+      case 'heart': return $r('sys.symbol.heart')
+      case 'timer': return $r('sys.symbol.clock')
+      case 'rate': return $r('sys.symbol.forward_end_fill')
+      case 'landscape': return $r('sys.symbol.arrow_up_left_and_arrow_down_right')
+      case 'lyrics': return $r('sys.symbol.textformat')
+      case 'share': return $r('sys.symbol.share')
+      case 'ringtone': return $r('sys.symbol.bell_fill')
+      case 'reload': return $r('sys.symbol.arrow_clockwise')
+      case 'cover': return $r('sys.symbol.arrow_down_circle')
+      case 'settings': return $r('sys.symbol.gearshape')
+      default: return $r('sys.symbol.plus_circle')
+    }
+  }
+
+  private actionTitle(id: string): string {
+    return PLAYER_ACTION_OPTIONS.find((option: PlayerActionOption) => option.id === id)?.title || id
+  }
+
+  private performAction(id: string): void {
+    switch (id) {
+      case 'cast': this.openCastPicker(); break
+      case 'collect': this.openCollectSheet(); break
+      case 'download': this.openDownloadQualitySheet(); break
+      case 'wiki': this.closeSheet(); if (this.isNonCatalogAudio()) { this.openAudioDetails() } else { this.pageStack.pushPathByName('SongWikiPage', this.playerStore.currentSong) }; break
+      case 'album': this.closeSheet(); this.openCurrentAlbum(); break
+      case 'effects': this.closeSheet(); this.pageStack.pushPathByName('AudioEffectsPage', null); break
+      case 'similar': this.insertSimilarSong(); break
+      case 'style': case 'heart': this.closeSheet(); this.pageStack.pushPathByName('DecorationCenterPage', null); break
+      case 'timer': this.activeSheet = 'timer'; break
+      case 'rate': this.activeSheet = 'rate'; break
+      case 'landscape': this.closeSheet(); this.setLandscape(!this.landscapeMode); break
+      case 'lyrics': this.activeSheet = 'lyricSettings'; break
+      case 'share': this.closeSheet(); this.shareSong(); break
+      case 'ringtone': this.openRingtonePage(); break
+      case 'reload': this.reloadSongPage(); break
+      case 'cover': this.saveCoverFromMenu(); break
+      case 'settings': this.closeSheet(); this.pageStack.pushPathByName('SettingsPage', null); break
+    }
+  }
+
+  private async saveBottomActions(actions: string[]): Promise<void> {
+    try {
+      await PlayerActions.save(this.getUIContext().getHostContext() as common.Context, actions)
+      this.bottomActions = actions.slice()
+      this.customizeVisible = false
+    } catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '保存失败') }
+  }
+
+  @Builder
+  private ToolOption(icon: Resource, title: string, detail: string, action: () => void) {
+    Row({ space: 18 }) {
+      SymbolGlyph(icon).fontSize(23).fontColor([TC.textPrimary()])
+      Text(title).fontSize(16).fontColor(TC.textPrimary()).layoutWeight(1)
+      Text(detail).fontSize(12).fontColor(TC.textSecondary())
+    }.width('100%').height(58).padding({ left: 22, right: 22 }).onClick(action)
+  }
+
+  @Builder
+  private PlaybackRateSheet() {
+    Column({ space: 20 }) {
+      this.SheetHeader('倍速播放', this.playerStore.playbackSpeed === 1 ? '已关闭倍速' : '当前 ' + this.playerStore.playbackSpeed + '×')
+      Text(this.ratePreview === 1 ? '1.0× · 原速' : this.ratePreview + '×').fontSize(32).fontWeight(FontWeight.Bold).fontColor(TC.textPrimary())
+      Slider({ value: Math.max(0, PLAYBACK_RATES.findIndex((option) => option.value === this.ratePreview)),
+        min: 0, max: PLAYBACK_RATES.length - 1, step: 1 }).width('90%').selectedColor(TC.accent())
+        .onChange((value: number) => {
+          this.ratePreview = PLAYBACK_RATES[Math.round(value)].value
+          try { playerController.setPlaybackSpeed(this.ratePreview) }
+          catch (error) { BubbleTip.show(this.getUIContext(), error instanceof Error ? error.message : '倍速调整失败') }
+        })
+      Row() {
+        Text('0.125×').fontSize(12).fontColor(TC.textSecondary())
+        Blank()
+        Text('3.0×').fontSize(12).fontColor(TC.textSecondary())
+      }.width('86%')
+      Button('恢复 1.0×').backgroundColor(TC.accent()).onClick(() => { this.ratePreview = 1; playerController.setPlaybackSpeed(1) })
+    }.width('100%').padding({ bottom: 24 })
+  }
+
+  @Builder
+  private TimerSheet() {
+    Column({ space: 16 }) {
+      this.SheetHeader('定时关闭', SleepTimerService.enabled ? '剩余 ' + SleepTimerService.format(SleepTimerService.remainingMs) : '播放时开始倒计时')
+      Text(this.timerMinutes + ' 分钟').fontSize(27).fontColor(TC.textPrimary())
+      Slider({ value: this.timerMinutes, min: 5, max: 180, step: 5 }).width('90%').selectedColor(TC.accent())
+        .onChange((value: number) => this.timerMinutes = value)
+      Row() {
+        Text('播完整首歌后停止').fontSize(15).fontColor(TC.textPrimary()).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.timerAfterSong }).onChange((value: boolean) => this.timerAfterSong = value)
+      }.width('90%')
+      Row({ space: 18 }) {
+        Button('关闭定时').onClick(() => { SleepTimerService.cancel(); this.closeSheet() })
+        Button('开始定时').backgroundColor(TC.accent()).onClick(() => { SleepTimerService.start(this.timerMinutes, this.timerAfterSong); this.closeSheet() })
+      }
+    }.width('100%').padding({ bottom: 26 })
+  }
+
+  @Builder
+  private CustomizeBottom() {
+    PlayerActionCustomizer({ initial: this.bottomActions, onSave: (value: string[]) => this.saveBottomActions(value), onClose: () => this.customizeVisible = false })
+  }
+
+  @Builder
+  private RoamingModes() {
+    FmModeSelector({ onSelect: (option: FmModeOption) => this.selectFmMode(option), onClose: () => this.fmModeVisible = false })
+  }
+
+  @Builder
+  private BottomActions() {
+    Row() {
+      ForEach(this.bottomActions.filter((id: string) => !this.isNonCatalogAudio() || ['cast', 'wiki', 'effects', 'style', 'timer', 'rate', 'landscape', 'lyrics', 'reload', 'settings'].includes(id)), (id: string) => {
+        this.SmallAction(this.actionIcon(id), this.actionTitle(id), () => this.performAction(id))
+      }, (id: string) => id)
+      this.SmallAction($r('sys.symbol.ellipsis_circle'), '更多', () => this.activeSheet = 'more')
+    }.width('100%').height(50).padding({ left: 12, right: 12, bottom: 8 })
+      .onAreaChange((_oldArea: Area, area: Area) => this.toolbarWidth = Math.max(1, Number(area.width) - 24))
+  }
+
+  @Builder
+  private LandscapePlayer() {
+    Column() {
+      Row({ space: 16 }) {
+        SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(23).fontColor([this.psIcon()]).onClick(() => this.setLandscape(false))
+        Text(this.playerStore.isRoaming ? '私人漫游 · ' + PrivateFmService.current().title : this.playerStore.currentSong.name)
+          .fontSize(16).fontColor(this.psText()).maxLines(1).layoutWeight(1).onClick(() => { if (this.playerStore.isRoaming) { this.fmModeVisible = true } })
+        SymbolGlyph($r('sys.symbol.arrow_right_up_and_square')).fontSize(23).fontColor([this.psIcon()]).onClick(() => this.shareSong())
+        SymbolGlyph($r('sys.symbol.ellipsis_circle')).fontSize(23).fontColor([this.psIcon()]).onClick(() => this.activeSheet = 'more')
+      }.width('100%').height(48).padding({ left: 20, right: 20 })
+      Row({ space: 14 }) {
+        Column({ space: 8 }) {
+          if (this.isPuzzle()) {
+            CoverPuzzle({ songKey: this.playerStore.currentSong.id, cover: this.playerStore.currentSong.img })
+          } else {
+            VinylRecord({ coverUrl: this.playerStore.currentSong.img, isPlaying: this.playerStore.isPlaying && !this.playerStore.isLoading,
+              diameter: this.vinylDiameter, backImage: this.playerStyle.vinylImage })
+          }
+          Text(this.playerStore.currentSong.name).fontSize(16).fontColor(this.psText()).maxLines(1)
+          Text(this.playerStore.currentSong.author).fontSize(12).fontColor(this.psDim()).maxLines(1)
+          Row({ space: 30 }) {
+            SymbolGlyph($r('sys.symbol.backward_fill')).fontSize(25).fontColor([this.psIcon()]).onClick(() => this.switchSong(-1))
+            SymbolGlyph(this.playerStore.isPlaying ? $r('sys.symbol.pause_circle_fill') : $r('sys.symbol.play_circle_fill'))
+              .fontSize(44).fontColor([this.psIcon()]).onClick(() => playerController.toggle())
+            SymbolGlyph($r('sys.symbol.forward_end_fill')).fontSize(25).fontColor([this.psIcon()]).onClick(() => this.switchSong(1))
+          }
+        }.width('43%').height('100%').justifyContent(FlexAlign.Center)
+          .onAreaChange((_oldArea: Area, area: Area) => { this.vinylDiameter = Math.max(90, Math.min(Number(area.width) - 32, Number(area.height) - 120)) })
+        this.LyricsPanel()
+      }.width('100%').layoutWeight(1)
+      Slider({ value: this.progressPosition(), min: 0, max: Math.max(1, this.playerStore.duration) })
+        .width('94%').selectedColor(this.psProgress()).trackThickness(2)
+        .onChange((value: number, mode: SliderChangeMode) => this.handleProgressChange(value, mode))
+    }.width('100%').height('100%').padding({ top: 4, bottom: 4 })
+  }
+
   @Builder
   private SmallAction(icon: Resource, text: string, onClick: () => void) {
     // 只留图标：无底版、无文字。灰色在深浅画布下都可读，
     // 后续可在「播放器样式」装扮里手动定义该颜色。
     Row() {
       SymbolGlyph(icon)
-        .fontSize(21)
+        .fontSize(Math.min(21, this.toolbarWidth / (this.bottomActions.length + 1) * 0.6))
         .fontColor([this.playerStyle.iconColor ? this.playerStyle.iconColor : '#999999'])
     }
     .justifyContent(FlexAlign.Center)
     .layoutWeight(1)
+    .height(42)
+    .accessibilityText(text)
     .onClick(onClick)
   }
 
@@ -1879,65 +2129,36 @@ export struct Play {
 
   @Builder
   private MoreSheet() {
-    Column() {
-      this.SheetHeader('歌曲选项', '刷新当前歌曲的封面、歌词和页面信息')
+    Column({ space: 8 }) {
       Row({ space: 14 }) {
-        if (this.pageReloading) {
-          LoadingProgress().width(24).height(24).color(TC.textPrimary())
-        } else {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(24).fontColor([TC.textPrimary()])
-        }
-        Column({ space: 4 }) {
-          Text(this.pageReloading ? '正在重新加载…' : '重新加载').fontSize(15).fontColor(TC.textPrimary())
-          Text('重新获取歌曲详情、封面与歌词').fontSize(11).fontColor(TC.textTertiary())
-        }
-        .layoutWeight(1).alignItems(HorizontalAlign.Start)
-      }
-      .width('100%').height(68).padding({ left: 20, right: 20 })
-      .enabled(!this.pageReloading).onClick(() => this.reloadSongPage())
-      Row({ space: 14 }) {
-        if (this.coverSaving) {
-          LoadingProgress().width(24).height(24).color(TC.textPrimary())
-        } else {
-          SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(24).fontColor([TC.textPrimary()])
-        }
-        Column({ space: 4 }) {
-          Text(this.coverSaving ? '正在保存封面…' : '保存歌曲封面').fontSize(15).fontColor(TC.textPrimary())
-          Text('将当前歌曲封面保存到系统图库').fontSize(11).fontColor(TC.textTertiary())
-        }
-        .layoutWeight(1).alignItems(HorizontalAlign.Start)
-      }
-      .width('100%').height(68).padding({ left: 20, right: 20 })
-      .enabled(!this.coverSaving && this.playerStore.currentSong.img.length > 0)
-      .onClick(() => this.saveCoverFromMenu())
-      Row({ space: 14 }) {
-        if (this.simiInserting) {
-          LoadingProgress().width(24).height(24).color(TC.textPrimary())
-        } else {
-          SymbolGlyph($r('sys.symbol.plus_circle')).fontSize(24).fontColor([TC.textPrimary()])
-        }
-        Column({ space: 4 }) {
-          Text(this.simiInserting ? '正在插播…' : '插播相似歌曲').fontSize(15).fontColor(TC.textPrimary())
-          Text('获取相似歌曲并插入到当前歌曲之后').fontSize(11).fontColor(TC.textTertiary())
-        }
-        .layoutWeight(1).alignItems(HorizontalAlign.Start)
-      }
-      .width('100%').height(68).padding({ left: 20, right: 20 })
-      .enabled(!this.simiInserting && this.playerStore.currentSong.id.length > 0)
-      .onClick(() => this.insertSimilarSong())
-      Row({ space: 14 }) {
-        SymbolGlyph($r('sys.symbol.bell_fill')).fontSize(22).fontColor([TC.textPrimary()])
-        Column({ space: 4 }) {
-          Text('设为铃声').fontSize(15).fontColor(TC.textPrimary())
-          Text('裁剪一段作为闹钟、短信、通知或来电铃声').fontSize(11).fontColor(TC.textTertiary())
-        }
-        .layoutWeight(1).alignItems(HorizontalAlign.Start)
-        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(16).fontColor([TC.textTertiary()])
-      }
-      .width('100%').height(68).padding({ left: 20, right: 20 })
-      .enabled(this.playerStore.currentSong.id.length > 0)
-      .onClick(() => this.openRingtonePage())
-    }
+        Image(this.playerStore.currentSong.img).width(60).height(60).objectFit(ImageFit.Cover).borderRadius(10)
+        Column({ space: 6 }) {
+          Text(this.playerStore.currentSong.name).fontSize(20).fontWeight(FontWeight.Bold).fontColor(TC.textPrimary()).maxLines(1)
+          Text(this.playerStore.currentSong.author).fontSize(14).fontColor(TC.accent()).maxLines(1)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        HeartLike({ liked: this.liked, iconSize: 25 }).onClick(() => this.toggleLike())
+      }.width('100%').padding(20)
+      Divider().color(TC.divider())
+      Scroll() {
+        Column() {
+          this.ToolOption($r('sys.symbol.plus_circle'), '插播相似歌曲', '', () => this.performAction('similar'))
+          this.ToolOption($r('sys.symbol.music'), '音质：' + this.playerStore.qualityTitle(), '', () => this.openQualitySheet())
+          this.ToolOption($r('sys.symbol.waveform'), '音效', '', () => this.performAction('effects'))
+          this.ToolOption($r('sys.symbol.opticaldisc'), '播放器样式', '', () => this.performAction('style'))
+          this.ToolOption($r('sys.symbol.arrow_up_left_and_arrow_down_right'), this.landscapeMode ? '退出横屏' : '横屏', '', () => this.performAction('landscape'))
+          this.ToolOption($r('sys.symbol.heart'), '红心动效', '', () => this.performAction('heart'))
+          Divider().color(TC.divider()).margin({ left: 20, right: 20 })
+          this.ToolOption($r('sys.symbol.clock'), '定时关闭', SleepTimerService.enabled ? SleepTimerService.format(SleepTimerService.remainingMs) : '未开启', () => this.performAction('timer'))
+          this.ToolOption($r('sys.symbol.forward_end_fill'), '倍速播放', this.playerStore.playbackSpeed === 1 ? '关闭' : this.playerStore.playbackSpeed + '×', () => this.performAction('rate'))
+          this.ToolOption($r('sys.symbol.gearshape'), '播放与显示设置', '', () => this.performAction('settings'))
+          this.ToolOption($r('sys.symbol.list_bullet'), '底部功能自定义', '', () => { this.closeSheet(); this.customizeVisible = true })
+          Divider().color(TC.divider()).margin({ left: 20, right: 20 })
+          this.ToolOption($r('sys.symbol.arrow_clockwise'), '重新加载', '', () => this.performAction('reload'))
+          this.ToolOption($r('sys.symbol.arrow_down_circle'), '保存歌曲封面', '', () => this.performAction('cover'))
+          this.ToolOption($r('sys.symbol.bell_fill'), '设为铃声', '', () => this.performAction('ringtone'))
+        }.width('100%').padding({ bottom: 24 })
+      }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+    }.width('100%').height('100%')
   }
 
   private openRingtonePage(): void {
@@ -2086,38 +2307,19 @@ export struct Play {
 
   @Builder
   private BottomSheet() {
-    Stack({ alignContent: Alignment.Bottom }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .backgroundColor('rgba(0,0,0,0.58)')
-        .onClick(() => this.closeSheet())
+    SheetSkinFrame() {
       Column() {
         if (this.activeSheet === 'lyricSettings') {
-          LyricSettingsSheet({ value: this.lyricAppearance,
-            onPreview: (value: LyricPreferences) => { this.lyricAppearance = value; this.updateCurrentLyric() },
-            onClose: () => this.closeSheet() })
-        } else if (this.activeSheet === 'quality') {
-          this.QualitySheet()
-        } else if (this.activeSheet === 'downloadQuality') {
-          this.DownloadQualitySheet()
-        } else if (this.activeSheet === 'queue') {
-          this.QueueSheet()
-        } else if (this.activeSheet === 'collect') {
-          this.CollectSheet()
-        } else if (this.activeSheet === 'more') {
-          this.MoreSheet()
-        }
-      }
-      .width('100%')
-      .height(this.activeSheet === 'quality' || this.activeSheet === 'downloadQuality' ? '62%' : this.activeSheet === 'more' ? '56%' : '68%')
-      .backgroundColor(TC.surfaceCard())
-      .borderRadius({ topLeft: 28, topRight: 28 })
-      .shadow({ radius: 28, color: 'rgba(0,0,0,0.45)', offsetY: -5 })
-      .transition(TransitionEffect.translate({ y: 700 }).animation({ duration: 260, curve: Curve.EaseOut }))
+          LyricSettingsSheet({ value: this.lyricAppearance, onPreview: (value: LyricPreferences) => { this.lyricAppearance = value; this.updateCurrentLyric() }, onClose: () => this.closeSheet() })
+        } else if (this.activeSheet === 'quality') { this.QualitySheet() }
+        else if (this.activeSheet === 'downloadQuality') { this.DownloadQualitySheet() }
+        else if (this.activeSheet === 'queue') { this.QueueSheet() }
+        else if (this.activeSheet === 'collect') { this.CollectSheet() }
+        else if (this.activeSheet === 'more') { this.MoreSheet() }
+        else if (this.activeSheet === 'rate') { this.PlaybackRateSheet() }
+        else if (this.activeSheet === 'timer') { this.TimerSheet() }
+      }.width('100%').height('100%')
     }
-    .width('100%')
-    .height('100%')
   }
 
   build() {
@@ -2125,6 +2327,9 @@ export struct Play {
         Stack() {
         PlayerBackdrop({ style: this.playerStyle, coverUrl: this.playerStore.currentSong.img })
 
+        if (this.landscapeMode) {
+          this.LandscapePlayer()
+        } else {
         Scroll() {
         Column() {
           if (!this.lyricsImmersive) {
@@ -2135,18 +2340,19 @@ export struct Play {
               .fontColor([this.psIcon()])
               .onClick(() => this.pageStack.pop())
             Column({ space: 2 }) {
-              Text('正在播放').fontSize(10).fontColor(this.psDim())
+              Text(this.playerStore.isRoaming ? '私人漫游 · ' + PrivateFmService.current().title : '正在播放').fontSize(12).fontColor(this.psDim())
               Text(this.playerStore.currentSong.album || '网易云音乐')
                 .fontSize(12)
                 .fontColor(this.psText())
                 .maxLines(1)
-                .onClick(() => this.openCurrentAlbum())
+                .onClick(() => { if (this.playerStore.isRoaming) { this.fmModeVisible = true } else { this.openCurrentAlbum() } })
             }
             .layoutWeight(1)
-            SymbolGlyph($r('sys.symbol.ellipsis_circle'))
+            .onClick(() => { if (this.playerStore.isRoaming) { this.fmModeVisible = true } })
+            SymbolGlyph($r('sys.symbol.arrow_right_up_and_square'))
               .fontSize(24)
               .fontColor([this.psIcon()])
-              .onClick(() => this.activeSheet = 'more')
+              .onClick(() => this.shareSong())
             }
             .width('100%')
             .height(58)
@@ -2156,6 +2362,9 @@ export struct Play {
 
           if (this.showLyrics) {
             this.LyricsPanel()
+          } else if (this.isPuzzle()) {
+            CoverPuzzle({ songKey: this.playerStore.currentSong.id, cover: this.playerStore.currentSong.img,
+              showLyricShortcut: true, onShowLyrics: () => this.openLyrics() }).layoutWeight(1)
           } else {
             Column({ space: 14 }) {
               Stack() {
@@ -2338,22 +2547,7 @@ export struct Play {
             .justifyContent(FlexAlign.SpaceAround)
             .alignItems(VerticalAlign.Center)
 
-            Row() {
-            this.SmallAction($r('sys.symbol.media_center'), '多端协同', () => this.openCastPicker())
-            if (this.isNonCatalogAudio()) {
-              this.SmallAction($r('sys.symbol.info_circle'), this.playerStore.currentSong.localUri ? '本地音乐' : this.playerStore.currentSong.programId ? '节目详情' : '音乐电台', () => this.openAudioDetails())
-            } else {
-            this.SmallAction($r('sys.symbol.folder_badge_plus'), '收藏歌单', () => this.openCollectSheet())
-            this.SmallAction($r('sys.symbol.arrow_down_circle'), '下载', () => this.openDownloadQualitySheet())
-            this.SmallAction($r('sys.symbol.arrow_right_up_and_square'), '分享', () => this.shareSong())
-            this.SmallAction($r('sys.symbol.info_circle'), '歌曲百科', () => {
-              this.pageStack.pushPathByName('SongWikiPage', this.playerStore.currentSong)
-            })
-            }
-            }
-            .width('100%')
-            .constraintSize({ minHeight: 50 })
-            .padding({ left: 16, right: 16, bottom: 10 })
+            this.BottomActions()
 
             if (this.playerStore.errorMessage) {
               Text(this.playerStore.errorMessage)
@@ -2371,14 +2565,24 @@ export struct Play {
         }
         .width('100%').height('100%').scrollBar(BarState.Off)
         .scrollable(this.lyricsImmersive ? ScrollDirection.None : ScrollDirection.Vertical)
+        }
 
         // 标了「叠在黑胶上层」的图层画在这里：盖住旋转唱片，但仍在半模态之下
         PlayerAboveLayers({ style: this.playerStyle })
 
-        if (this.activeSheet) {
-          this.BottomSheet()
-        }
+        Column().width(0).height(0)
+          .bindSheet(this.toolsVisible, this.BottomSheet(), {
+            height: this.activeSheet === 'rate' ? 350 : this.activeSheet === 'timer' ? 400 : '78%',
+            backgroundColor: TC.sheetBackground(), showClose: false, dragBar: true,
+            onDisappear: () => this.closeSheet()
+          })
 
+        Column().width(0).height(0).bindContentCover(this.customizeVisible, this.CustomizeBottom(), {
+          modalTransition: ModalTransition.DEFAULT, onDisappear: () => this.customizeVisible = false
+        })
+        Column().width(0).height(0).bindContentCover(this.fmModeVisible, this.RoamingModes(), {
+          modalTransition: ModalTransition.DEFAULT, onDisappear: () => this.fmModeVisible = false
+        })
         if (this.shareSheetVisible) {
           ShareSheet({
             shareParam: this.shareParam,
@@ -2400,6 +2604,9 @@ export struct Play {
         })
     }
     .hideTitleBar(true)
+    .onHidden(() => this.restoreOrientation())
+    .onShown(() => { if (this.landscapeMode) { this.setLandscape(true) } })
+    .onBackPressed(() => { if (this.landscapeMode) { this.setLandscape(false); return true }; return false })
   }
 }
 
